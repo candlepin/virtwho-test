@@ -213,4 +213,9 @@ remaining entries below are genuinely new.)
 The mutation battery (`mutation-checks.sh`, next to this file) is
 the executable counterpart of this table: it proves the suite
 actually catches regressions in the behaviors the checkpoints
-encode.
+encode. Its default mode runs the full suite once per entry (a
+local maintainers' run; the entry count is printed by the run
+itself), and its `--check-anchors` mode -- which applies every
+entry and only asserts the anchored text still matches -- runs in
+the Lint workflow's `mutation-anchors` job, so a code change that
+drifts an anchor reds CI in the same push.
