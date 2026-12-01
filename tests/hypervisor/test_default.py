@@ -7,6 +7,7 @@
 :caselevel: Component
 """
 
+import shlex
 import time
 
 import pytest
@@ -15,6 +16,7 @@ from tests.conftest import wait_for_consumer
 from virtwho import HYPERVISOR, REGISTER, logger
 from virtwho.base import hostname_get
 from virtwho.configure import hypervisor_create
+from virtwho.destination import api_base
 from virtwho.settings import config
 
 
@@ -140,13 +142,49 @@ class TestHypervisorPositive:
             if hasattr(config.rhsm, "proxy_hostname") and hasattr(
                 config.rhsm, "proxy_port"
             ):
-                proxy_env_statement = f"https_proxy=http://{config.rhsm.proxy_hostname}:{config.rhsm.proxy_port}"
+                proxy_url = (
+                    f"http://{config.rhsm.proxy_hostname}:"
+                    f"{config.rhsm.proxy_port}"
+                )
+                proxy_env_statement = (
+                    f"https_proxy={shlex.quote(proxy_url)}"
+                )
 
+            # The container tier's destination is the per-run
+            # Candlepin pod on this host: the pipeline env's
+            # HTTPS_PROXY (and any stage proxy statement above)
+            # must not route this pod-facing curl through a proxy
+            # that can never reach the guest's own ports. The bypass
+            # is scoped to the destination host only.
+            noproxy_statement = ""
+            if getattr(config.job, "destination", "") == "container":
+                noproxy_statement = (
+                    f"--noproxy {shlex.quote(register_data['server'])}"
+                )
+
+            # Every ini-derived value (the credentials, the server,
+            # the api_base URL) is shlex-quoted into the command
+            # string: they are downloaded, untrusted input executed
+            # through a remote shell -- the same discipline
+            # virtwho/destination.py's guest_probe_command() models.
+            # -u takes the user:password pair as ONE argument.
+            credentials = shlex.quote(
+                f"{register_data['username']}:"
+                f"{register_data['password']}"
+            )
+            api = api_base(
+                register_data["server"],
+                register_data["port"],
+                register_data["prefix"],
+            )
+            guestids_url = shlex.quote(
+                f"{api}/consumers/{hypervisor_uuid}/guestids/{guest_uuid}"
+            )
             cmd = (
-                f"{proxy_env_statement} curl -s -k -u "
-                f"{register_data['username']}:{register_data['password']} "
-                f"https://{register_data['server']}/subscription/"
-                f"consumers/{hypervisor_uuid}/guestids/{guest_uuid}"
+                f"{proxy_env_statement} curl -s -k "
+                f"-u {credentials} "
+                f"{noproxy_statement} "
+                f"{guestids_url}"
             )
 
             # Retry until RHSM API reflects virt-who reported data
@@ -170,11 +208,17 @@ class TestHypervisorPositive:
             assert "attributes" in output
         else:
             guest_registered_id = satellite.host_id(guest_hostname)
-            cmd = (
-                f"curl -X GET -s -k -u "
-                f"{register_data['username']}:{register_data['password']} "
-                f"https://{register_data['server']}/api/v2/hosts/{guest_registered_id}"
+            # the same shlex discipline as the rhsm branch above:
+            # ini-derived credentials and server, one remote shell
+            credentials = shlex.quote(
+                f"{register_data['username']}:"
+                f"{register_data['password']}"
             )
+            hosts_url = shlex.quote(
+                f"https://{register_data['server']}"
+                f"/api/v2/hosts/{guest_registered_id}"
+            )
+            cmd = f"curl -X GET -s -k -u {credentials} {hosts_url}"
 
             # Retry until Satellite API reflects virt-who reported data
             # Using exponential backoff: 5s, 10s, 20s, 30s, 30s... (max 3 minutes)

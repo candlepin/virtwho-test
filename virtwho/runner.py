@@ -5,7 +5,12 @@ import time
 
 from virtwho import HYPERVISOR, PRINT_JSON_FILE, FailException, logger
 from virtwho.base import msg_search
-from virtwho.configure import get_hypervisor_handler, virtwho_ssh_connect
+from virtwho.configure import (
+    get_hypervisor_handler,
+    get_register_handler,
+    virtwho_ssh_connect,
+)
+from virtwho.destination import normalize_prefix
 
 
 class VirtwhoRunner:
@@ -338,28 +343,38 @@ class VirtwhoRunner:
         if "0 hypervisors and 0 guests found" in rhsm_log:
             msg = "0 hypervisors and 0 guests found"
         elif "virtwho.main DEBUG" in rhsm_log or "rhsm.connection DEBUG" in rhsm_log:
-            if "satellite" in self.register_type:
-                prefix = "/rhsm"
-            elif "rhsm" in self.register_type:
-                prefix = "/subscription"
-            else:
-                prefix = ""
-            if prefix:
-                if self.mode == "local":
-                    msg = (
-                        r"Response: status=20.*requestUuid.*request="
-                        rf'"PUT {prefix}/consumers'
-                    )
-                    return len(re.findall(msg, rhsm_log, re.IGNORECASE))
-                else:
-                    for pattern in [
-                        rf'"PUT {prefix}/consumers',
-                        rf'"POST {prefix}/hypervisors',
-                    ]:
-                        msg = r"Response: status=20.*requestUuid.*request=" + pattern
-                        hits = re.findall(msg, rhsm_log, re.IGNORECASE)
-                        if hits:
-                            return len(hits)
+            # Prefix-aware: the report/heartbeat request
+            # lines carry the ini-configured prefix (e.g.
+            # request="POST /candlepin/hypervisors/..."), so the
+            # count reads zero against any destination whose prefix
+            # is not /subscription -- read it from the register
+            # section, falling back to the per-tier defaults. A
+            # register type whose section the ini does not carry
+            # (e.g. the unwired rhsm_sw tier) also falls back to the
+            # default instead of raising at log-analysis time.
+            # normalize_prefix never returns an empty prefix (the
+            # tier default always applies), so the patterns below
+            # always carry a concrete prefix.
+            try:
+                register = get_register_handler(self.register_type)
+                configured = getattr(register, "prefix", "")
+            except AttributeError:
+                configured = ""
+            prefix = normalize_prefix(configured, self.register_type)
+            if self.mode == "local":
+                msg = (
+                    r"Response: status=20.*requestUuid.*request="
+                    rf'"PUT {prefix}/consumers'
+                )
+                return len(re.findall(msg, rhsm_log, re.IGNORECASE))
+            for pattern in [
+                rf'"PUT {prefix}/consumers',
+                rf'"POST {prefix}/hypervisors',
+            ]:
+                msg = r"Response: status=20.*requestUuid.*request=" + pattern
+                hits = re.findall(msg, rhsm_log, re.IGNORECASE)
+                if hits:
+                    return len(hits)
         else:
             if self.mode == "local":
                 msg = r"Sending update in guests lists for config"
