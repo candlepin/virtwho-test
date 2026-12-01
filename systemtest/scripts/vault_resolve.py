@@ -18,9 +18,8 @@ generator, and sentinels are resolved here into the tmpfs ini.
 
 Resolution is SELECTIVE: the caller names the options to resolve (the
 generator passes the active cell's sections -- see
-:func:`resolve_sections` and :func:`resolve_options`), so the
-credentials of the other hypervisor families never land on a guest
-that does not need them. Sentinels the environment already overrides
+:func:`resolve_options`), so the credentials of the other hypervisor
+families never land on a guest that does not need them. Sentinels the environment already overrides
 are not resolved at all: the env value is final, so a Vault outage
 must not block a cell whose credentials are all env-supplied.
 
@@ -35,7 +34,8 @@ from the command line:
   without an address are a configuration error. The address must use
   ``https`` -- the AppRole secret_id and the client token must never
   travel in cleartext -- unless ``VAULT_ALLOW_HTTP`` explicitly opts
-  out (loopback/fake servers in the self-test);
+  out (loopback/fake servers in the companion self-test suite,
+  branch cct-3162/selftests);
 - ``VAULT_SKIP_VERIFY``: skip the TLS certificate validation of the
   Vault server (needed with self-signed certificates; insecure);
 - ``VIRTWHO_VAULT_REQUIRED``: strict mode -- a base carrying any
@@ -44,7 +44,19 @@ from the command line:
 
 Each secret path is read at most once per resolver instance (the
 decoded payload is cached by path, failures included), and each
-(path, key) outcome is cached on top of that.
+(path, key) outcome is cached on top of that. Connection-level
+failures only (URLError, timeout, connection reset) are retried a
+bounded number of times with a short backoff -- a transient Vault or
+network blip must not abort a whole cell -- while anything the server
+answered (any HTTP status, auth/permission failures included) and any
+malformed response fails immediately and loudly.
+
+Before the first sentinel is fetched, a CANARY waits out a Vault-path
+outage episode (see :meth:`VaultResolver.canary`): the multi-burst
+exhaustion episodes observed on the guest->Vault route outlast the
+per-sentinel ladder's backoff budget by an order of magnitude, so
+resolution entry first probes the endpoint at the connection level
+and waits, bounded and env-tunable, for the path to come back.
 
 This module is stdlib-only (urllib.request) so it works in any phase
 (prepare or execute), with any python3 and no pip installs. Secret
@@ -59,7 +71,10 @@ is wrong and must be located; the token never appears anywhere.
 import http.client
 import json
 import os
+import socket
 import ssl
+import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -71,14 +86,89 @@ SENTINEL_PREFIX = "@vault:"
 STRICT_ENV_VAR = "VIRTWHO_VAULT_REQUIRED"
 
 # environment variable that allows a plaintext http:// VAULT_ADDR
-# (self-test fake servers only; the secret_id and client token would
-# otherwise travel in cleartext)
+# (companion self-test fake servers only, branch cct-3162/selftests;
+# the secret_id and client token would otherwise travel in cleartext)
 ALLOW_HTTP_ENV_VAR = "VAULT_ALLOW_HTTP"
 
 # seconds to wait for each Vault request
 REQUEST_TIMEOUT = 10
 
+# bounded retry for CONNECTION-LEVEL failures only (URLError,
+# timeout, connection reset): a transient Vault/network blip must not
+# abort a whole cell. 5 total attempts with an exponential backoff
+# between them (worst-case backoff wait ~30 s, still bounded well
+# under any step limit; each attempt keeps the 10 s request timeout).
+# Auth/permission failures (any HTTP status -- the server ANSWERED)
+# and malformed responses are final: retrying those is pointless and
+# only delays the loud failure.
+REQUEST_ATTEMPTS = 5
+RETRY_BACKOFF_SECONDS = (2, 4, 8, 16)
+
+# --- the Vault-path canary ------------------------------------------------
+# The multi-burst Vault-path exhaustion episodes (CCT-3155 ledger,
+# runs #13-#15: ~50 s -> 10m31s -> 17m33s, widening; 0/12 successful
+# resolutions; the fault isolated to the guest->Vault route) defeat
+# the per-sentinel ladder above: its worst-case backoff is ~30 s, so
+# a run whose resolution starts INSIDE an episode dies there -- four
+# cells at a time. The canary converts "die immediately inside an
+# episode" into "wait out the episode, then proceed" for episodes
+# within a bounded, env-tunable budget: at resolution entry (before
+# the first sentinel is fetched) it probes the Vault endpoint at the
+# CONNECTION level -- one unauthenticated request to the sys/health
+# path, no token, no AppRole login, no secret read -- and while that
+# probe cannot connect, it waits and re-probes.
+CANARY_TIMEOUT_ENV_VAR = "VIRTWHO_VAULT_CANARY_TIMEOUT"
+CANARY_INTERVAL_ENV_VAR = "VIRTWHO_VAULT_CANARY_INTERVAL"
+# ~10 minutes by default (the two shorter observed episodes; the
+# longest was 17m33s and widening -- 10 minutes bounds the prepare
+# phase while waiting out most of the observed window), polling
+# every ~30 s. Both are plain non-secret knobs; unparseable or
+# negative values fall back to the defaults, never a crash.
+CANARY_DEFAULT_TIMEOUT_SECONDS = 600.0
+CANARY_DEFAULT_INTERVAL_SECONDS = 30.0
+# each individual probe is bounded like a normal Vault request
+CANARY_PROBE_TIMEOUT_SECONDS = 10.0
+
+
+def _env_seconds(environ, name, default):
+    """A non-negative float knob from *environ*, or *default*.
+
+    Unparseable or negative values fall back to the default: the
+    canary knobs are operator conveniences, never a crash surface.
+    """
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
 _TRUTHY_VALUES = ("1", "true", "yes", "on")
+
+
+def _is_connection_error(error):
+    """Whether an error is a connection-level (transient) failure.
+
+    Deliberately narrow: only errors meaning the request never
+    completed are retried. Anything the server answered (HTTPError is
+    caught before this), any malformed-URL error (InvalidURL) and any
+    malformed response (ValueError from the JSON decode) is final.
+    """
+    if isinstance(error, urllib.error.URLError):
+        # HTTPError is a URLError subclass but is caught by the
+        # earlier except clause; a URLError here means the request
+        # never completed (DNS failure, refused, timed out)
+        return True
+    if isinstance(error, (socket.timeout, ConnectionError)):
+        # socket.timeout: py3.6-3.9 it is a bare OSError, py3.10+ it
+        # is TimeoutError -- name it explicitly either way.
+        # ConnectionError: reset, refused, broken pipe.
+        return True
+    return isinstance(error, http.client.RemoteDisconnected)
+
 
 
 class VaultError(Exception):
@@ -215,6 +305,117 @@ class VaultResolver:
                 " plaintext)"
             )
 
+    def _probe_error(self, url):
+        """The connection-level error class of ONE unauthenticated
+        probe of *url*, or None when the endpoint answered.
+
+        Any HTTP response -- including an error status, and including
+        a redirect (refused, never followed: the same no-redirect rule
+        as :meth:`_request`) -- means the path is up. Only
+        connection-level failures (the request never completing) mean
+        down. The probe carries NO credentials (no token header, no
+        AppRole login), so even a misdirected endpoint learns nothing
+        and no secret_id use is spent on liveness polling.
+        """
+        request = urllib.request.Request(url)
+        handlers = [_RefuseRedirects()]
+        if self._ssl_context is not None:
+            handlers.append(
+                urllib.request.HTTPSHandler(context=self._ssl_context)
+            )
+        opener = urllib.request.build_opener(*handlers)
+        try:
+            with opener.open(request, timeout=CANARY_PROBE_TIMEOUT_SECONDS):
+                return None
+        except urllib.error.HTTPError:
+            # the endpoint ANSWERED (any status): the path is up
+            return None
+        except VaultError:
+            # a refused redirect is an HTTP answer too
+            return None
+        except (
+            urllib.error.URLError,
+            OSError,
+            http.client.HTTPException,
+        ) as error:
+            return type(error).__name__
+
+    def canary(self):
+        """Wait out a Vault-path outage episode, then return.
+
+        Probes ``<address>/v1/sys/health`` at the connection level
+        (unauthenticated: no token, no secret reads) and, while the
+        probe cannot connect, waits ``VIRTWHO_VAULT_CANARY_INTERVAL``
+        (default 30 s) and re-probes, up to the
+        ``VIRTWHO_VAULT_CANARY_TIMEOUT`` budget (default 600 s; both
+        plain non-secret knobs). Invoked once at resolution entry
+        (see :func:`resolve_options`), BEFORE the per-sentinel
+        5-attempt ladder runs -- converting "die immediately inside
+        an episode" into "wait out the episode, then proceed" for
+        episodes within the budget.
+
+        Honest limits: an episode LONGER than the budget still
+        aborts (loudly, naming the canary and the waited duration --
+        never a hung prepare); an episode that starts AFTER the
+        canary passed still meets the per-sentinel ladder alone; and
+        the canary is a bandage over an infra fault, not a cure --
+        the guest->Vault route fix is the real remedy. No-op when no
+        address is configured or the address is plaintext http
+        without the explicit opt-out (resolution's own pre-flight
+        errors name those cases). The log lines and the error name
+        the error class and the budget only -- never the address of
+        the Vault server, never a credential.
+
+        :raises VaultError: when the budget is exhausted.
+        """
+        address = self.address
+        if not address:
+            return
+        if not address.lower().startswith("https://") and not self._allow_http:
+            return
+        budget = _env_seconds(self._environ, CANARY_TIMEOUT_ENV_VAR,
+                              CANARY_DEFAULT_TIMEOUT_SECONDS)
+        interval = _env_seconds(self._environ, CANARY_INTERVAL_ENV_VAR,
+                                CANARY_DEFAULT_INTERVAL_SECONDS)
+        url = f"{address.rstrip('/')}/v1/sys/health"
+        start = time.monotonic()
+        deadline = start + budget
+        probes = 0
+        while True:
+            probes += 1
+            error_class = self._probe_error(url)
+            if error_class is None:
+                if probes > 1:
+                    print(
+                        f"WARNING: the Vault canary reached the Vault"
+                        f" endpoint on probe {probes}",
+                        file=sys.stderr,
+                    )
+                return
+            waited = time.monotonic() - start
+            if waited >= budget:
+                raise VaultError(
+                    f"the Vault canary exhausted its {budget:g}s budget"
+                    f" without reaching the Vault endpoint ({probes}"
+                    f" connection-level probe(s) over ~{waited:g}s,"
+                    f" last failure class: {error_class}): the"
+                    " guest->Vault route has been down for the whole"
+                    " budget. Aborting here, before the per-sentinel"
+                    " resolution ladder -- an outage episode longer"
+                    " than the budget still aborts (raise"
+                    f" {CANARY_TIMEOUT_ENV_VAR} to wait longer); the"
+                    " infra fix for the guest->Vault route is the"
+                    " real cure"
+                )
+            print(
+                f"WARNING: the Vault canary cannot reach the Vault"
+                f" endpoint ({error_class}); re-probing every"
+                f" {interval:g}s until the {budget:g}s budget is"
+                " spent",
+                file=sys.stderr,
+            )
+            time.sleep(max(0.0, min(interval, deadline - time.monotonic())))
+
     def resolve(self, value):
         """Resolve a sentinel into the value it refers to.
 
@@ -235,10 +436,16 @@ class VaultResolver:
         return resolved
 
     def _request(self, url, payload=None):
-        """One HTTP request to the Vault server; JSON body or VaultError.
+        """One Vault request (with bounded connection-level retry);
+        JSON body or VaultError.
 
-        Never lets a urllib error message through: those can embed the
-        request URL, which would leak the address of the Vault server.
+        Connection-level failures (URLError, timeout, connection
+        reset) are retried up to REQUEST_ATTEMPTS total attempts with
+        a short backoff; every other failure -- any HTTP status
+        (auth/permission included) and any malformed response -- fails
+        immediately and loudly. Never lets a urllib error message
+        through: those can embed the request URL, which would leak the
+        address of the Vault server.
         """
         body = None
         headers = {}
@@ -247,35 +454,56 @@ class VaultResolver:
             headers["Content-Type"] = "application/json"
         else:
             headers["X-Vault-Token"] = self._get_token()
-        request = urllib.request.Request(url, data=body, headers=headers)
-        # redirects are never followed (see _RefuseRedirects), so an
-        # opener with the refusal handler replaces the default one
-        handlers = [_RefuseRedirects()]
-        if self._ssl_context is not None:
-            handlers.append(
-                urllib.request.HTTPSHandler(context=self._ssl_context)
-            )
-        opener = urllib.request.build_opener(*handlers)
-        try:
-            with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as error:
-            raise VaultError(
-                f"Vault request failed: HTTP {error.code}"
-            )
-        except (
-            urllib.error.URLError,
-            OSError,
-            ValueError,
-            http.client.HTTPException,
-        ) as error:
-            # InvalidURL (a space or control character in the address
-            # or in a sentinel path) derives from HTTPException, not
-            # from ValueError/OSError: without it in the tuple the
-            # error escapes as a raw traceback that echoes the URL
-            raise VaultError(
-                f"Vault request failed: {type(error).__name__}"
-            )
+        for attempt in range(1, REQUEST_ATTEMPTS + 1):
+            # the Request object is rebuilt per attempt: the opener
+            # mutates it (adds unredirected headers), so a fresh one
+            # keeps every attempt identical
+            request = urllib.request.Request(url, data=body, headers=headers)
+            # redirects are never followed (see _RefuseRedirects), so
+            # an opener with the refusal handler replaces the default
+            # one
+            handlers = [_RefuseRedirects()]
+            if self._ssl_context is not None:
+                handlers.append(
+                    urllib.request.HTTPSHandler(context=self._ssl_context)
+                )
+            opener = urllib.request.build_opener(*handlers)
+            try:
+                with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as error:
+                # the server ANSWERED: an auth/permission failure
+                # (403) or any other status is final -- retrying it
+                # would only delay the loud failure
+                raise VaultError(
+                    f"Vault request failed: HTTP {error.code}"
+                )
+            except (
+                urllib.error.URLError,
+                OSError,
+                ValueError,
+                http.client.HTTPException,
+            ) as error:
+                # InvalidURL (a space or control character in the
+                # address or in a sentinel path) derives from
+                # HTTPException, not from ValueError/OSError: without
+                # it in the tuple the error escapes as a raw traceback
+                # that echoes the URL
+                if attempt < REQUEST_ATTEMPTS and _is_connection_error(error):
+                    # name the attempt number and the error class
+                    # only -- never the URL (it embeds the address of
+                    # the Vault server) and never any value
+                    print(
+                        f"WARNING: Vault request attempt {attempt} of"
+                        f" {REQUEST_ATTEMPTS} failed with"
+                        f" {type(error).__name__}; retrying",
+                        file=sys.stderr,
+                    )
+                    time.sleep(RETRY_BACKOFF_SECONDS[attempt - 1])
+                    continue
+                raise VaultError(
+                    f"Vault request failed: {type(error).__name__}"
+                )
 
     def _read_path(self, path):
         """The decoded kv2 payload of a path, read at most once.
@@ -370,6 +598,14 @@ def resolve_options(cfg, targets, resolver=None):
     env-supplied credential is never resolved (the env overlay applies
     it afterwards anyway, so a Vault outage cannot block it).
 
+    When at least one target is a sentinel, the Vault canary runs
+    FIRST, once, at this resolution entry (see
+    :meth:`VaultResolver.canary`): while the Vault path is down it
+    waits out the outage episode, bounded and env-tunable, instead of
+    burning the per-sentinel ladder inside it. Targets without a
+    sentinel never trigger the canary -- an env-supplied cell does not
+    wait for a path it will not read.
+
     An unresolved sentinel among the targets is a hard error: the run
     is credentialed by construction, and a missing value would
     silently produce an empty credential.
@@ -378,10 +614,17 @@ def resolve_options(cfg, targets, resolver=None):
     :param targets: iterable of ``(section, option)`` pairs.
     :param resolver: an optional pre-built :class:`VaultResolver`.
     :return: the number of sentinels resolved (never their values).
-    :raises VaultError: if a target cannot be resolved, or the
-        resolved value is not single-line.
+    :raises VaultError: if a target cannot be resolved, the resolved
+        value is not single-line, or the canary budget is exhausted.
     """
     resolver = resolver if resolver is not None else VaultResolver()
+    if any(is_sentinel(cfg.get(section, option))
+           for section, option in targets):
+        # the canary carries no credentials and is a no-op without
+        # an address (the pre-flight errors of resolve name those
+        # cases), so running it here cannot fail a cell that
+        # resolve itself would not have failed
+        resolver.canary()
     resolved = 0
     for section, option in targets:
         value = cfg.get(section, option)
@@ -408,22 +651,3 @@ def resolve_options(cfg, targets, resolver=None):
         cfg.set(section, option, secret)
         resolved += 1
     return resolved
-
-
-def resolve_sections(cfg, sections, resolver=None):
-    """Resolve every sentinel of the REQUESTED sections, in place.
-
-    Section-level wrapper over :func:`resolve_options`: every
-    sentinel of the named sections is a target. The generator uses
-    :func:`resolve_options` directly (it excludes env-overridden
-    slots); this wrapper keeps the simple all-sentinels-of-a-section
-    contract for other callers.
-    """
-    targets = [
-        (section, option)
-        for section in sections
-        if cfg.has_section(section)
-        for option in cfg.options(section)
-        if is_sentinel(cfg.get(section, option))
-    ]
-    return resolve_options(cfg, targets, resolver)
