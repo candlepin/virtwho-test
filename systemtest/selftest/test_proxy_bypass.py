@@ -196,5 +196,11 @@ class TestSuiteSideBypassWiring:
         text = TEST_DEFAULT.read_text()
         assert 'getattr(config.job, "destination", "") ' \
                '== "container"' in text
-        assert "--noproxy {register_data['server']}" in text, \
+        # the bypass host is ini-derived, so it rides the same
+        # shlex.quote discipline as the rest of the command (the
+        # review-299 blocker-4 fix: untrusted ini values stay one
+        # argument in the remote shell)
+        assert "--noproxy {shlex.quote(register_data['server'])}" in text, \
             "the guestids curl lost its container-tier proxy bypass"
+        assert "import shlex" in text, \
+            "the guestids curl lost its shlex discipline"

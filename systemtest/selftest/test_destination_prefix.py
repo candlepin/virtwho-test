@@ -126,8 +126,14 @@ class TestHardcodeSiteContracts:
     def test_register_py_uses_api_base(self):
         text = (REPO_ROOT / "virtwho" / "register.py").read_text()
         assert "from virtwho.destination import api_base" in text
-        assert "api_base(register.server, register.port, " \
-            "register.prefix)" in text
+        # the ini values ride getattr guards into api_base (the
+        # review-299 consistency fix: a hand-written ini without
+        # port/prefix must not crash here, the same class as the
+        # baseurl guard; the empty values normalize to the tier
+        # defaults inside api_base)
+        assert 'getattr(register, "port", "")' in text
+        assert 'getattr(register, "prefix", "")' in text
+        assert "api_base(" in text
         assert 'f"https://{register.server}/subscription"' not in text
 
     def test_runner_py_uses_normalize_prefix(self):
@@ -141,8 +147,13 @@ class TestHardcodeSiteContracts:
         text = (REPO_ROOT / "tests" / "hypervisor" /
                 "test_default.py").read_text()
         assert "from virtwho.destination import api_base" in text
-        assert "api_base(register_data['server'], " \
-            "register_data['port'], register_data['prefix'])" in text
+        assert "api_base(" in text
+        # every ini-derived value of the guestids curl is
+        # shlex-quoted into the remote-shell command string (the
+        # review-299 blocker-4 discipline, the same one
+        # destination.py's guest_probe_command models)
+        assert "import shlex" in text
+        assert "shlex.quote(" in text
         assert "/subscription/" not in text
 
     def test_conftest_skip_reads_marker_and_destination(self):
