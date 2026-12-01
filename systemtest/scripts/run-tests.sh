@@ -111,10 +111,15 @@ if [ -f .virtwho-ini-generated ]; then
     # non-secret sidecar .virtwho-computed.ini): the virt-who NEVRA and
     # test_rpms, the compose resolved by setup-virtwho-test.sh, and the
     # kubevirt guest coordinates discovered by prepare-kubevirt.sh.
-    # Env-provided values always win (except the resolved compose, which
-    # is strictly better than the raw alias re-read from the env). The
-    # guest root account (username/password, set by this script) is
-    # filled in as a default when the env provides none.
+    # The version-under-test trio and the resolved compose OVERRIDE the
+    # base ini -- they are computed ground truth about what this run
+    # tests, while the base ini is the statically published
+    # VIRTWHO_INI_URL file whose values can lag the compose actually
+    # under test. The guest root account (username=root and the
+    # per-run password set above -- from VIRTWHO_VIRTWHO_PASSWORD or
+    # randomly generated, never a published default) is filled in as a
+    # default when the env provides none. The password reaches this
+    # merge via the environment (never argv), like the kubevirt token.
     GUEST_ROOT_PASS="$GUEST_ROOT_PASS" python3 - /dev/shm/virtwho.ini .virtwho-computed.ini <<'PYEOF'
 import configparser
 import os
@@ -137,17 +142,45 @@ def fallback(section, option, default):
     elif default is not None:
         new.set(section, option, default)
 
+def override(section, option):
+    # Computed ground truth: a sidecar value ALWAYS wins over the
+    # base ini (the base ini is generated from the statically
+    # published VIRTWHO_INI_URL file, whose version-under-test
+    # values can lag the compose actually under test) -- INCLUDING
+    # an empty sidecar value, which CLEARS a stale base-ini value
+    # (a nightly run's "no TEST_RPMS" is ground truth too). An
+    # option the sidecar does not carry at all keeps the base
+    # ini's own value (the hand-run local shape; the setup script
+    # records the virt-who NEVRA only when a real one resolves).
+    if computed.has_option(section, option):
+        if not new.has_section(section):
+            new.add_section(section)
+        new.set(section, option, computed.get(section, option))
+
+def override_nonempty(section, option):
+    # rhel_compose keeps the non-empty rule: an unresolved compose
+    # records an empty value that must keep the base/env alias
+    # instead of clearing it.
+    if computed.has_option(section, option) and computed.get(section, option):
+        if not new.has_section(section):
+            new.add_section(section)
+        new.set(section, option, computed.get(section, option))
+
 fallback("virtwho", "username", "root")
 fallback("virtwho", "password", os.environ.get("GUEST_ROOT_PASS"))
-fallback("virtwho", "package", None)
-fallback("virtwho", "test_rpms", None)
+# the version-under-test trio: the virt-who NEVRA, the gating
+# test_rpms and the undertest RPM cache path (recorded in the
+# sidecar so the package tests can reinstall the version under
+# test with every repo disabled, never from the destination's
+# content repo) -- computed ground truth, exactly like
+# rhel_compose.
+override("virtwho", "package")
+override("virtwho", "test_rpms")
+override("virtwho", "undertest_rpm")
 # rhel_compose: setup-virtwho-test.sh resolved the TF alias (e.g.
 # RHEL-10-Nightly) to the real compose ID; prefer that over the raw
 # alias re-read from the environment.
-if computed.has_option("job", "rhel_compose") and computed.get("job", "rhel_compose"):
-    if not new.has_section("job"):
-        new.add_section("job")
-    new.set("job", "rhel_compose", computed.get("job", "rhel_compose"))
+override_nonempty("job", "rhel_compose")
 for option in ("guest_ip", "guest_port"):
     fallback("kubevirt", option, None)
 
