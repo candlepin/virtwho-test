@@ -182,6 +182,30 @@ warning instead of shredded -- the ini is downloaded input and must
 not aim the finish step at arbitrary files. The ini and the SSH key,
 by contrast, are tmpfs-only.
 
+Per-run guest-IP discovery (ahv/hyperv/libvirt): the guests inside
+these hypervisors receive DHCP addresses, so a static ``guest_ip`` in
+the base ini goes stale. Before the suite starts, ``run-tests.sh``
+calls ``systemtest/scripts/discover-guest-ips.sh``, which asks the
+hypervisor itself for the guest's current address (``virsh domifaddr``
+over ssh for libvirt, PowerShell ``Get-VMNetworkAdapter`` over ssh for
+hyperv, the Prism REST API for ahv) and patches ``guest_ip`` in the
+tmpfs ini. The ini is downloaded, untrusted input on this path too:
+its values are data, never code -- the guest name travels to the
+libvirt/hyperv hypervisors through ssh's stdin behind a fixed command
+string and is percent-encoded for the ahv query, so a quote in an ini
+value cannot become remote code. Discovery needs ``server``,
+``username`` and ``guest_name`` in the active hypervisor's ini
+section; when any is absent the script skips with a warning and the
+static ``guest_ip`` stands (a missing ini file is the only hard
+error). A failed discovery is only a warning: the ini value is kept
+as the fallback. Only the IP is written back, never credentials --
+and when the discovered address differs from a non-empty ini value,
+the overwrite is logged as a WARNING naming both values (on a
+multi-NIC guest the management plane may report a different NIC
+first). ``VIRTWHO_SKIP_IP_DISCOVERY=1`` disables the discovery
+entirely for labs with a known-good static ``guest_ip`` (the ini
+value is kept and the skip is logged).
+
 Environment variable contract (all optional; option names are
 lower-cased into the ini, e.g. ``VIRTWHO_ESX_GUEST_IP`` -> ``guest_ip``
 of ``[esx]``):
@@ -356,6 +380,11 @@ Notes:
   named there are destroyed wherever they live, bypassing the
   confinement check (operator-supplied, e.g. by a CI job -- never
   derived from the downloaded ini).
+* ``VIRTWHO_SKIP_IP_DISCOVERY=1`` (optional) disables the per-run
+  guest-IP discovery above: the ini's existing ``guest_ip`` is kept
+  and the skip is logged. For labs with a known-good static
+  ``guest_ip`` (e.g. multi-NIC guests whose management plane reports
+  a different NIC first).
 * Known limitations: on kubevirt image-mode (bootc) runs the
   kubeconfig write is skipped when the target directory is not
   writable (``prepare-kubevirt.sh`` tests writability explicitly and
