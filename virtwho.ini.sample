@@ -59,7 +59,7 @@ package=virt-who-1.30.10-1.el10.noarch
 brew=http://brew.example.com/koji/taskinfo?taskID=0
 test_rpms=
 proxy_server=proxy.example.com
-proxy_port=3128
+proxy_port=CHANGE_ME
 
 ; The section of [rhsm] and [satellite] are used to define subscription servers
 ; server is a required option to indicate where to register
@@ -81,7 +81,7 @@ port=443
 default_org=CHANGE_ME
 activation_key=
 proxy_hostname=proxy.example.com
-proxy_port=3128
+proxy_port=CHANGE_ME
 
 [satellite]
 server=satellite.example.com

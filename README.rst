@@ -125,7 +125,7 @@ The invariant is enforced, not just documented: the generator
 resolves a symlinked output path and writes through to the target
 (never replacing the link with a regular file), and the finish step
 shreds a regular legacy ``virtwho.ini`` found in a tree before
-unlinking it. Three disk exceptions exist and are destroyed by the
+unlinking it. Four disk exceptions exist and are destroyed by the
 finish step: the kubevirt kubeconfigs (below), the suite's own
 artifacts under the tree's ``temp/`` directory --
 ``VirtwhoHypervisorConfig`` writes ``temp/<mode>.conf`` (it carries
@@ -138,7 +138,17 @@ the per-mode configs uploaded to ``/etc/virt-who.d/``:
 ``[virtwho] server`` to the guest's own address, so the upload lands
 on the same machine the finish step runs on) carrying the same
 hypervisor and register passwords, and the Hyper-V keytab twin is
-uploaded to the same directory; all are shredded by the finish step.
+uploaded to the same directory -- and the copies the suite's
+*tests* write themselves, wherever they land (provenance, not
+location, is what makes them exceptions):
+``tests/function/test_cli.py`` copies the per-mode config to
+``/root/test_cli_config.conf`` (to exercise ``virt-who -c``), the
+tests leave suffixed/hidden variants in ``/etc/virt-who.d/``
+(``esx.conf.txt``, ``.test.conf.swp``), and the upgrade tests
+(``tests/upgrade/test_upgrade.py``) pull the per-mode configs and
+``/etc/virt-who.conf`` onto ``/tmp`` (``<mode>.conf.pre``/``.post``,
+``virt-who.conf.pre``/``.post``) to compare them across the upgrade;
+all are shredded by the finish step.
 
 The SSH key for the libvirt hypervisor is injected as
 ``CCT_SSH_KEY_B64`` (base64); it is decoded to
@@ -236,6 +246,34 @@ Notes:
   either. Both are delivered as plain request-time variables by the
   rhsm-jobs virt-who pipelines (follow-up MR !560, merged 2026-11-19);
   the in-repo internal defaults stay removed.
+* ``VIRTWHO_SQUID_IMAGE`` (optional, plain non-secret variable) names
+  the container image the bad-proxy tests run
+  (``tests/conftest.py`` and the two pre-pull hooks); there is no
+  default -- the bad-proxy tests skip with a warning when it is unset,
+  so pipelines that run them must deliver it. Both CI pipelines do
+  (rhsm-jobs !562, merged 2026-11-20, delivers it to both virt-who
+  pipelines as a plain request-time variable), and the live
+  validation runs confirm the delivery end to end: the bad-proxy
+  fixture executed there (the tests skip only via their unrelated
+  RHEL-75641/RHEL-12391 xfail marker, never via the unset-variable
+  skip). A pipeline that sees the unset-variable skip therefore has a
+  delivery regression, not an expected outcome.
+* ``VIRTWHO_VIRTWHO_PASSWORD`` (secret) sets the root password of the
+  guest the suite itself logs into (the virt-who host IS this guest,
+  so ``run-tests.sh`` sets the account's password from it); when
+  unset, a random per-run password is generated instead -- there is
+  no default, so nothing published can log in as root on a suite
+  guest.
+* ``VIRTWHO_KUBECONFIG_ROOT`` (optional) is the single kubeconfig
+  confinement root shared by the write side
+  (``prepare-kubevirt.sh``) and the finish-step shred
+  (``cleanup-secrets.sh``); default ``/root``. Setting it moves both
+  gates together -- a kubeconfig can never be written somewhere the
+  finish step would refuse to shred it. ``VIRTWHO_CLEANUP_KUBECONFIGS``
+  is the trusted explicit-list override for the shred side: paths
+  named there are destroyed wherever they live, bypassing the
+  confinement check (operator-supplied, e.g. by a CI job -- never
+  derived from the downloaded ini).
 * Known limitations: on kubevirt image-mode (bootc) runs the
   kubeconfig write is skipped when the target directory is not
   writable (``prepare-kubevirt.sh`` tests writability explicitly and
@@ -271,6 +309,21 @@ Environment variable                 Purpose
                                      unless ``VAULT_ALLOW_HTTP=1``)
                                      for any sentinel in the base,
                                      active or not
+``VIRTWHO_VAULT_CANARY_TIMEOUT``     the Vault canary's wait budget
+                                     in seconds (default 600): when
+                                     sentinel resolution starts
+                                     during a guest->Vault path
+                                     outage episode, the resolver
+                                     first probes the endpoint
+                                     unauthenticated and waits out
+                                     the episode up to this budget
+                                     before the per-sentinel retry
+                                     ladder runs; on exhaustion it
+                                     aborts loudly naming the
+                                     canary. Plain non-secret.
+``VIRTWHO_VAULT_CANARY_INTERVAL``    the canary's re-probe interval
+                                     in seconds (default 30); plain
+                                     non-secret
 ===================================  =============================
 
 ``VIRTWHO_INI_URL`` itself is a *plain* (non-secret) Testing Farm
