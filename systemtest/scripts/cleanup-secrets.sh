@@ -37,6 +37,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
+# The containerized Candlepin destination (CCT-3155): teardown of the
+# per-run pod. Best-effort and idempotent (a stage-tier run, or a run
+# where the pod never deployed, finds nothing to remove). The pod's
+# values are synthetic public test data, so nothing new needs
+# shredding; the /etc/hosts entry and CA anchor are deliberately left
+# in place (the guest is ephemeral). The pod yaml is resolved through
+# the ONE shared knob VIRTWHO_CANDLEPIN_POD_YAML so the deploy side
+# (prepare-candlepin.sh) and this teardown agree on the manifest a
+# `podman play kube --down` will undo. VIRTWHO_CLEANUP_POD_YAML
+# remains as the teardown-only override. prepare-candlepin.sh tears
+# the pod down on each of its own failure paths; a pod orphaned by a
+# hard kill of the prepare phase is still removed here (the --down is
+# unconditional), bounded by the plan's lifetime.
+VIRTWHO_CLEANUP_POD_YAML=${VIRTWHO_CLEANUP_POD_YAML:-${VIRTWHO_CANDLEPIN_POD_YAML:-${SCRIPT_DIR}/../config/candlepin-pod.yaml}}
+if command -v podman > /dev/null 2>&1 && [ -r "$VIRTWHO_CLEANUP_POD_YAML" ]; then
+    podman play kube --down "$VIRTWHO_CLEANUP_POD_YAML" > /dev/null 2>&1 || \
+        podman pod rm -f candlepin > /dev/null 2>&1 || true
+fi
+
 # Locations, overridable so the self-test can run this REAL script
 # against a sandboxed tree with the same layout (see
 # test-generate-virtwho-ini.sh).
