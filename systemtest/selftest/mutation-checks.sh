@@ -15,7 +15,7 @@
 # Two modes (every run prints the entry count itself -- len(BATTERY)
 # -- so no prose number restated by hand can drift):
 #
-#   default: one full suite run per entry (~45 s each, ~35 minutes
+#   default: one full suite run per entry (~50 s each, ~40 minutes
 #   locally). NOT wired into CI on purpose; run it manually before
 #   touching systemtest/scripts/:
 #
@@ -599,6 +599,23 @@ BATTERY = [
      "systemtest/scripts/vault_resolve.py",
      "        resolver.canary()\n",
      "        pass\n",
+     False),
+    # 42) curl-auth escaping removal (punch item 5 of the #299 split
+    # review): curl_auth_config emits the raw credential -- a real
+    # credential carrying " or \ would terminate or corrupt the curl
+    # -K - stdin config line (the synthetic baked account carries
+    # neither special, so only the encoding protects the transport).
+    ("curl-auth-escaping-removed",
+     "curl_auth_config emits the raw credential (the "
+     "backslash-then-quote escaping removed -- a credential "
+     "carrying either special terminates or corrupts the curl "
+     "-K - stdin config line)",
+     "systemtest/scripts/prepare-candlepin.sh",
+     '    user=${user//\\\\/\\\\\\\\}\n'
+     '    user=${user//\\"/\\\\\\"}\n'
+     '    pass=${pass//\\\\/\\\\\\\\}\n'
+     '    pass=${pass//\\"/\\\\\\"}\n',
+     '    :\n',
      False),
 ]
 
