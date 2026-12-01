@@ -472,9 +472,45 @@ Environment variable                 Purpose
 ``VIRTWHO_INI_URL`` itself is a *plain* (non-secret) Testing Farm
 variable.
 
-The host-side self-tests for the generator/tmpfs plumbing and the
-guest-IP discovery live on the companion branch ``cct-3162/selftests``
-(stacked on this branch; merged immediately after it).
+Self-tests for the generator/tmpfs plumbing and the guest-IP
+discovery live under ``systemtest/selftest/`` as a pytest suite that
+runs the REAL scripts in throwaway tmpfs sandboxes (fake
+hypervisor output, a fake Vault on loopback; no real credentials or
+network involved). The sandbox root is ``/dev/shm`` by default and
+follows ``VIRTWHO_SELFTEST_SHM`` when set: the suite's command
+stubs are scripts *executed from* their sandboxes, so the sandbox
+tmpfs must be exec-mounted -- a session preflight fails once, with
+that hint, on hosts whose ``/dev/shm`` is mounted ``noexec``
+(Docker's default among them) instead of letting every test die
+misattributed. It runs on every push and pull request in the
+``Lint`` workflow's ``selftest`` job and can be run manually::
+
+    python -m pytest systemtest/selftest/ -v
+
+Its host-side dependencies are declared in
+``systemtest/selftest/requirements.txt`` (installed by the lint job
+via ``pip install -r``); the repo-root ``requirements.txt`` pins the
+GUEST suite's environment -- including its older ``pytest`` -- and is
+intentionally separate. Always invoke the self-tests by path, as the
+lint job does: a bare ``pytest`` at the repository root also collects
+the guest suite's ``tests/`` (whose conftest expects a provisioned
+guest). To re-run a single test, paste its node ID from a ``-v`` run
+or select by name with ``-k`` (e.g. ``python -m pytest
+systemtest/selftest/ -k same_value``). The checkpoint parity of the
+bash-to-pytest conversion is recorded in
+``systemtest/selftest/PARITY.md``, and
+``systemtest/selftest/mutation-checks.sh`` is the matching
+maintainers' tool: it applies the standing battery of
+security-regression mutations to a throwaway copy of the tree and
+asserts the suite catches every one (local run, ~45 s per entry,
+roughly half an hour -- the entry count is printed by the run
+itself, never restated here; the battery first proves the unmutated
+suite green on the host). Its fast ``--check-anchors`` mode applies
+every entry and only asserts the anchored text still matches -- a
+few seconds, no suite run -- and runs in the ``Lint`` workflow's
+``mutation-anchors`` job, so a code change that drifts a battery
+anchor reds CI in the same push; the full battery stays a manual
+pre-flight before touching ``systemtest/scripts/``.
 
 .. _virtwho-test: https://github.com/candlepin/virtwho-test
 .. _Eko: https://github.com/eko999
