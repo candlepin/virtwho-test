@@ -4,7 +4,7 @@
 # mutations (the executable counterpart of PARITY.md).
 #
 # For each mutation in the battery below, this script copies the
-# repository to a throwaway tree under /dev/shm (tmpfs; the copy
+# repository to a throwaway tree under the sandbox tmpfs (the copy
 # carries no real credentials -- every value the suite touches is an
 # RFC 2606/5737 dummy), applies the ONE mutation to the copy, runs
 # the full pytest selftest suite AGAINST THE COPY and asserts the run
@@ -12,29 +12,55 @@
 # matches (the code drifted) is a loud error, never a silently green
 # run; a mutation the suite survives is a MISS and fails this script.
 #
-# Not wired into the Lint workflow on purpose: 45 full suite runs
-# (~35 minutes locally, ~45 s per run). Run it manually before
-# touching systemtest/scripts/:
+# Two modes (every run prints the entry count itself -- len(BATTERY)
+# -- so no prose number restated by hand can drift):
 #
-#     bash systemtest/selftest/mutation-checks.sh
+#   default: one full suite run per entry (~45 s each, ~35 minutes
+#   locally). NOT wired into CI on purpose; run it manually before
+#   touching systemtest/scripts/:
 #
-# Prerequisites: the selftest requirements installed
+#       bash systemtest/selftest/mutation-checks.sh
+#
+#   --check-anchors: apply every entry and only assert its anchor
+#   still matches -- NO suite runs, a few seconds. This one IS
+#   wired into CI (the Lint workflow's mutation-anchors job), so
+#   the PR that drifts the code reds the battery's anchors in the
+#   same push instead of at the next manual run weeks later.
+#
+# The full mode first proves the UNMUTATED suite green on this host
+# (a red baseline -- a noexec sandbox tmpfs, missing requirements, a
+# broken checkout -- would make every mutation read as caught; the
+# battery's own vacuous-green guard).
+#
+# The sandbox tmpfs honors VIRTWHO_SELFTEST_SHM like the suite
+# itself (see systemtest/selftest/_utils.py): on a host whose
+# /dev/shm is mounted noexec, point it at an exec tmpfs.
+#
+# Prerequisites (full mode): the selftest requirements installed
 # (systemtest/selftest/requirements.txt) -- the same environment the
 # manual `python -m pytest systemtest/selftest/ -v` run needs.
 set -euo pipefail
 
+MODE=full
+case "${1:-}" in
+    --check-anchors) MODE=anchors ;;
+    "") ;;
+    *) echo "usage: bash $0 [--check-anchors]" >&2; exit 2 ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-WORK=$(mktemp -d /dev/shm/virtwho-mutations.XXXXXX)
+SHM="${VIRTWHO_SELFTEST_SHM:-/dev/shm}"
+WORK=$(mktemp -d "${SHM}/virtwho-mutations.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-echo "Copying the repository to a throwaway tree under /dev/shm..."
+echo "Copying the repository to a throwaway tree under ${SHM}..."
 TREE="$WORK/tree"
 mkdir -p "$TREE"
 tar -C "$REPO_ROOT" --exclude=.git --exclude=__pycache__ \
     --exclude=.pytest_cache -cf - . | tar -C "$TREE" -xf -
 
-python3 - "$TREE" <<'PYEOF'
+python3 - "$TREE" "$MODE" <<'PYEOF'
 """Apply the standing mutation battery and assert each is caught.
 
 Every entry is (id, description, repo-relative path, old, new,
@@ -48,6 +74,7 @@ import subprocess
 import sys
 
 tree = sys.argv[1]
+anchors_only = len(sys.argv) > 2 and sys.argv[2] == "anchors"
 
 # --- the standing battery -------------------------------------------------
 # Every mutation here re-introduces a REAL regression this PR (or the
@@ -584,12 +611,33 @@ def run_suite():
         # producer feeds anymore; EOF (not an interactive hang) is
         # the right input for every run
         stdin=subprocess.DEVNULL)
+    out = proc.stdout + proc.stderr
     summary = ""
     for match in re.finditer(r"^([0-9]+ (?:failed|passed|error).*)$",
                              proc.stdout, re.MULTILINE):
         summary = match.group(1)
-    return proc.returncode, summary or "(no pytest summary line)"
+    return proc.returncode, summary or "(no pytest summary line)", out
 
+
+print(f"mutation battery: {len(BATTERY)} entries"
+      + (" (anchor check only, no suite runs)" if anchors_only
+         else " (one full suite run per entry)"))
+
+if not anchors_only:
+    # The battery's own vacuous-green guard: a red UNMUTATED suite
+    # on this host (a noexec sandbox tmpfs the suite's preflight
+    # rejects, missing requirements, a broken checkout) would make
+    # every mutation read as CAUGHT. A green baseline is what makes
+    # "caught" mean caught.
+    code, summary, out = run_suite()
+    if code != 0:
+        print("BASELINE RED: the unmutated suite must pass on this "
+              "host before the battery can mean anything -- a red "
+              "baseline makes every mutation read as caught.\n"
+              "----- unmutated suite output (tail) -----")
+        print("\n".join(out.splitlines()[-12:]))
+        sys.exit(1)
+    print(f"baseline green: the unmutated suite passes ({summary})")
 
 misses = []
 drifts = []
@@ -607,7 +655,10 @@ for mid, desc, rel, old, new, replace_all in BATTERY:
         f.write(original.replace(old, new) if replace_all
                 else original.replace(old, new, 1))
     try:
-        code, summary = run_suite()
+        if anchors_only:
+            print(f"ANCHOR {mid}: anchor verified in {rel}")
+            continue
+        code, summary, _ = run_suite()
     finally:
         with open(path, "w") as f:
             f.write(original)
@@ -620,6 +671,14 @@ for mid, desc, rel, old, new, replace_all in BATTERY:
 
 print()
 total = len(BATTERY)
+if anchors_only:
+    verified = total - len(drifts)
+    print(f"mutation battery anchors: {verified}/{total} verified "
+          f"({len(drifts)} drifted)")
+    if drifts:
+        sys.exit(1)
+    print("every battery entry's anchor matches the current code")
+    sys.exit(0)
 caught = total - len(misses) - len(drifts)
 print(f"mutation battery: {caught}/{total} caught "
       f"({len(misses)} missed, {len(drifts)} drifted)")
