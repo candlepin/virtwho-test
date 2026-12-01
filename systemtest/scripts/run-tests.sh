@@ -167,13 +167,18 @@ else
     INI_FILE=virtwho.ini
 fi
 
-# Fix up the ini with configparser, never sed/awk (review PR297-12):
+# Fix up the ini with configparser, never sed/awk:
 # `server = <ip>` (spaces around the delimiter) does not match a
 # ^server= regex, awk -F= truncates values containing '=', and sed -i
 # on a symlink path would replace the link with a regular file.
 # configparser reads and rewrites THROUGH the path (open "w" follows
-# symlinks), exactly like the merge block above.
-python3 - "$INI_FILE" "$GUEST_IP" <<'PYEOF'
+# symlinks), exactly like the merge block above. The same pass also
+# prints the [job] destination: nothing between here and the
+# pod-destination proxy block below can change it (the guest-IP
+# discovery step in between patches a hypervisor section's guest_ip
+# only), so the tier value is captured ONCE here instead of
+# re-opening the ini for it a third time.
+JOB_DESTINATION_RAW=$(python3 - "$INI_FILE" "$GUEST_IP" <<'PYEOF'
 import configparser
 import sys
 
@@ -186,7 +191,9 @@ if cfg.has_section("virtwho"):
     cfg.set("virtwho", "server", guest_ip)
 with open(path, "w") as f:
     cfg.write(f, space_around_delimiters=False)
+print(cfg.get("job", "destination", fallback=""))
 PYEOF
+)
 
 HYP=${HYPERVISOR:-esx}
 if [ "$HYP" = "libvirt" ]; then
@@ -232,10 +239,12 @@ if [ "$HYP" = "libvirt" ]; then
             # Download to a tmpfs staging file (unpredictable name), then
             # install 0600 to the final tmpfs path; the tmpfs copy is
             # shredded by cleanup-secrets.sh in the tmt finish step.
+            # The bounded-retry flag set is the one every download
+            # site shares (see generate-virtwho-ini.sh).
             SSH_KEY_TMP=/dev/shm/virtwho-ssh-key
             KEY_DL=$(mktemp /dev/shm/virtwho-key-download.XXXXXX)
-            curl -fsSL --retry 3 --retry-delay 10 --connect-timeout 5 \
-                -o "$KEY_DL" "$CCT_SSH_KEY_URL"
+            curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 10 \
+                --max-time 300 -o "$KEY_DL" "$CCT_SSH_KEY_URL"
             install -m 600 "$KEY_DL" "$SSH_KEY_TMP"
             rm -f "$KEY_DL"
         else
@@ -288,6 +297,34 @@ if [ "$HYP" = "libvirt" ]; then
     fi
 fi
 
+# --- pod-destination proxy bypass ---------------------------------
+# The tmt environment exports HTTPS_PROXY to every command and sets
+# no no_proxy anywhere. The suite's own connections to the per-run
+# Candlepin pod that run IN THIS PROCESS'S ENVIRONMENT (the RHSM
+# class's requests calls, anything else honoring the proxy env vars)
+# would be routed through the proxy, which can never reach the
+# guest's own pod ports. In container mode ONLY, append the
+# pod-host names to no_proxy/NO_PROXY (both spellings, existing
+# values preserved): external egress keeps the proxy, and the stage
+# tier (whose server REQUIRES the proxy) is untouched because the
+# export never runs there. The stage server must NEVER appear in
+# this list.
+# subscription-manager's guest-side connections do not read this
+# process's environment at all: they run through ssh with rhsm.conf
+# as their only proxy source, which is why configure-proxy.sh skips
+# the rhsm.conf proxy in container mode.
+# The tier value itself was captured once by the server-fixup pass
+# above (nothing in between can change it); only the lowercase
+# normalization happens here.
+JOB_DESTINATION=$(printf '%s' "${JOB_DESTINATION_RAW:-}" | tr '[:upper:]' '[:lower:]')
+if [ "$JOB_DESTINATION" = "container" ]; then
+    POD_HOSTS="localhost,127.0.0.1,candlepin"
+    no_proxy="${no_proxy:+${no_proxy},}${POD_HOSTS}"
+    NO_PROXY="${NO_PROXY:+${NO_PROXY},}${POD_HOSTS}"
+    export no_proxy NO_PROXY
+    echo "Container destination: bypassing the proxy for the pod hosts (${POD_HOSTS}); external egress keeps the proxy"
+fi
+
 # --- Image-mode-specific adjustments ---
 if is_bootc; then
   echo "Image-mode (bootc) detected"
@@ -325,6 +362,18 @@ fi
 
 cd "${VIRTWHO_TEST_DIR}"
 
+# --- vacuous-green guard ---------------------------------------------
+# A pipeline run whose ini selects the container destination must not
+# report green when the tier was silently absent: assert the readiness
+# marker BEFORE pytest starts. The guard reads the ini's [job] tier
+# record (not the env), so hand-written inis without the option keep
+# the old contract and satellite cells are exempt; bootc
+# container-build contexts keep the conftest skip (prepare
+# legitimately runs there without a runtime podman).
+if ! is_bootc; then
+    bash "${SCRIPT_DIR}/assert-candlepin-tier.sh" "$INI_FILE" "${VIRTWHO_TEST_DIR}"
+fi
+
 echo "=========================================="
 echo "Running virt-who regression tests"
 echo "=========================================="
@@ -348,12 +397,16 @@ if is_bootc; then
 fi
 
 set +e
+# -rs: the short-test-summary lists every skip with its FULL reason
+# -- the destination skip classes (marker-absent vs
+# guest-unreachable vs untrusted-CA) truncate to the same console
+# prefix without it.
 pytest tests/ \
     --tb=short \
     --junit-xml="${TMT_TEST_DATA}/junit.xml" \
     --html="${TMT_TEST_DATA}/report.html" \
     --self-contained-html \
-    -v -s \
+    -v -s -rs \
     ${PYTEST_ADDOPTS:-} \
     "${MARKER_ARGS[@]}" \
     "${IGNORE_ARGS[@]}"

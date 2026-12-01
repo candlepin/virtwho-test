@@ -166,7 +166,12 @@ The kubevirt service-account token is the one credential that touches
 real disk: the virt-who daemon reads its kubeconfig from fixed paths,
 so ``prepare-kubevirt.sh`` writes ``/root/kubeconfig`` and
 ``/root/kubeconfig-no-cert`` mode 0600, and ``cleanup-secrets.sh``
-shreds both files in the tmt finish step. The shred path follows the
+shreds both files in the tmt finish step. The write is confined the
+same way as the shred: ``prepare-kubevirt.sh`` refuses to write a
+kubeconfig (or the no-cert copy) to any path that is not an absolute
+path canonicalized under ``/root``, with a warning naming the refused
+path -- the token is never created somewhere the finish step would
+not shred it. The shred path follows the
 ini: the finish step reads ``[kubevirt]`` ``config_file`` /
 ``config_file_no_cert`` from the ini while it is still readable
 (falling back per-option to the two literals, which are also the
@@ -242,10 +247,82 @@ Notes:
 * ``VIRTWHO_REPO`` (optional) enables nightly compose alias resolution
   in ``setup-virtwho-test.sh``; there is no default. ``HTTPS_PROXY`` /
   ``HTTP_PROXY`` configure the subscription-manager proxy
-  (``configure-proxy.sh`` and the kubevirt guest); there is no default
-  either. Both are delivered as plain request-time variables by the
-  rhsm-jobs virt-who pipelines (follow-up MR !560, merged 2026-11-19);
-  the in-repo internal defaults stay removed.
+  (``configure-proxy.sh`` and the kubevirt guest) for the **stage**
+  tier only; there is no default either. Both are delivered as plain
+  request-time variables by the rhsm-jobs virt-who pipelines
+  (follow-up MR !560, merged 2026-11-19); the in-repo internal
+  defaults stay removed. Proxy scoping in the **container** tier
+  (the default): every pod-facing connection bypasses the proxy --
+  the prepare script's curls carry ``--noproxy`` per command, the
+  suite's process environment gains ``no_proxy`` for the pod hosts
+  (``localhost,127.0.0.1,candlepin``) before pytest, and
+  ``configure-proxy.sh`` / ``prepare-kubevirt.sh`` skip their
+  subscription-manager proxy configuration entirely -- because the
+  proxy can never route the guest's own pod ports, while external
+  egress (the image pulls) keeps riding it.
+* ``VIRTWHO_TEST_REPO`` / ``VIRTWHO_TEST_BRANCH`` (optional, plain
+  non-secret) select what ``setup-virtwho-test.sh`` shallow-clones for
+  the execute phase (default: the public ``virtwho-test`` repository's
+  ``main``). Cross-tree contract: the cloned tree is what actually
+  runs the suite, so it must carry the conftest destination logic of
+  the branch under test -- when testing destination features, point
+  ``VIRTWHO_TEST_BRANCH`` at a branch that has them (a mismatch runs
+  the destination-coupled tests unguarded on the old contract).
+* ``VIRTWHO_DESTINATION`` (optional, plain non-secret) selects the
+  ``[rhsm]`` destination tier. ``container`` (the **default**) is
+  the hermetic CI tier of CCT-3155: the generator fills ``[rhsm]``
+  with the SYNTHETIC values of the checked-in
+  ``systemtest/config/virtwho-container.ini`` (public-by-design test
+  data baked into the digest-pinned ``ghcr.io/candlepin`` images --
+  not sentinels, not env secrets, nothing to shred), the base's
+  ``[rhsm]`` sentinels are neither resolved nor kept, the baseurl
+  points at the deliberately-unbound local port
+  (``http://localhost:8080`` -- the pod carries no repo container:
+  virt-who tests virt-who's *reporting*, not content consumption, so
+  content access stays local with no CDN fallback and no external
+  egress, and every content operation against it fails locally and
+  bounded; registration is unaffected -- proven live with a full
+  ``subscription-manager register`` round-trip while nothing served
+  the content URL), ``VIRTWHO_RHSM_*`` env secrets do
+  **not** overlay the section (stale stage secrets from an old
+  pipeline are ignored with a warning), and no Vault wiring is
+  needed at all. The pod itself is deployed per run by
+  ``prepare-candlepin.sh`` (tmt prepare, AFTER the clone step -- the
+  marker lands in the cloned tree's root;
+  ``podman play kube`` of ``systemtest/config/candlepin-pod.yaml``,
+  CA trust and the ``candlepin`` hosts entry included). When the
+  tier is selected but the pod is absent, the contract is two-layer:
+  on a standard (non-bootc) run, ``run-tests.sh`` invokes
+  ``systemtest/scripts/assert-candlepin-tier.sh`` before pytest and
+  the missing ``.virtwho-candlepin-ready`` marker **fails the run
+  outright** (a broken tier is a red run, never green-with-skips);
+  the per-test skip in ``tests/conftest.py`` remains as
+  defense-in-depth for the contexts that legitimately have no
+  runtime podman (bootc container-build prepare contexts, hand
+  written inis without a ``[job] destination`` record).
+  ``stage`` restores the sentinel flow
+  unchanged for the scheduled fidelity tier (``[job]`` records the
+  selection in ``destination``). Known limits of the container tier:
+  the kubevirt guest VMs register against the ini's
+  ``server=candlepin``, which only resolves on the test guest
+  itself -- guest-side registration from inside the OCP cluster
+  needs the demonstrator cell's networking to route to the test
+  guest's published 8443 port; a remote guest that can route to the
+  pod host but does not trust its CA skips the guest-coupled tests
+  with a reason that names the trust gap (the probe is two-stage:
+  verified TLS first, ``-k`` only to classify the failure); and the
+  pre-baked data is synthetic, so tests needing real entitlement
+  content cannot run container tier (none do in the default path
+  today).
+* ``VIRTWHO_CP_APP_IMAGE`` / ``VIRTWHO_CP_DB_IMAGE`` (optional,
+  plain non-secret) override the digest-pinned candlepin image refs
+  of ``prepare-candlepin.sh`` (e.g. to test a refresh before
+  repinning); the vendored ``systemtest/config/candlepin-pod.yaml``
+  stays the canonical pin record. Refresh the digests deliberately,
+  in both places, and note the date in the yaml header. The pod is
+  two containers (app + db) since the run-#7 follow-up: there is no
+  repo container and no ``VIRTWHO_CP_REPO_IMAGE`` knob -- nothing in
+  the suite consumes content from the destination.
 * ``VIRTWHO_SQUID_IMAGE`` (optional, plain non-secret variable) names
   the container image the bad-proxy tests run
   (``tests/conftest.py`` and the two pre-pull hooks); there is no
@@ -264,6 +341,11 @@ Notes:
   unset, a random per-run password is generated instead -- there is
   no default, so nothing published can log in as root on a suite
   guest.
+* ``VIRTWHO_KUBEVIRT_GUEST_PASSWORD`` (secret) delivers ``[kubevirt]``
+  ``guest_password`` through the ``VIRTWHO_KUBEVIRT_*`` overlay above;
+  when unset or left as an unresolved ``@vault:`` sentinel,
+  ``prepare-kubevirt.sh`` warns and skips the guest VM proxy
+  configuration -- there is no default.
 * ``VIRTWHO_KUBECONFIG_ROOT`` (optional) is the single kubeconfig
   confinement root shared by the write side
   (``prepare-kubevirt.sh``) and the finish-step shred
@@ -278,7 +360,11 @@ Notes:
   kubeconfig write is skipped when the target directory is not
   writable (``prepare-kubevirt.sh`` tests writability explicitly and
   says so -- the prepare phase runs without a writable ``/root``);
-  the kubevirt tests then cannot run with a kubeconfig. The
+  the kubevirt tests then cannot run with a kubeconfig. In the
+  container destination tier, guests that cannot reach or trust the
+  per-run Candlepin pod skip the guest-coupled tests with a reason
+  naming the limitation (trust distribution to routable guests is
+  the documented follow-up). The
   ``[beaker]`` and ``[gating]`` ini sections are not covered by the
   ``VIRTWHO_*`` generator in env-only fallback mode (the sanitized base
   file can provide them). The ``rhsm_sw`` register path
