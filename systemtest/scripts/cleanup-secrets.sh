@@ -190,9 +190,12 @@ for dir in "${TREE_DIRS[@]}"; do
     done
     shred_file "$dir/temp/hyperv-kerberos.keytab"
     rmdir "$dir/temp" 2> /dev/null || true
-    # non-secret bookkeeping files from the prepare phase
+    # non-secret bookkeeping files from the prepare phase (incl. the
+    # containerized-Candlepin readiness marker of prepare-candlepin.sh
+    # and the version-under-test RPM cache of setup-virtwho-test.sh)
     rm -f "$dir/.virtwho-ini-generated" "$dir/.virtwho-computed.ini" \
-        2> /dev/null || true
+        "$dir/.virtwho-candlepin-ready" \
+        "$dir/virt-who-under-test.rpm" 2> /dev/null || true
 done
 
 # /etc/virt-who.d/<mode>.conf: Configure.save() uploads the suite's

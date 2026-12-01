@@ -77,7 +77,17 @@ How the ini is assembled:
    compose, the virt-who NEVRA, gating ``test_rpms``, the kubevirt
    guest coordinates) are recorded in the non-secret sidecar
    ``.virtwho-computed.ini`` and merged back by ``run-tests.sh`` when
-   it regenerates the ini at test time.
+   it regenerates the ini at test time. The version-under-test
+   values (the virt-who NEVRA, ``test_rpms``, the undertest RPM
+   cache path) and the resolved compose **override** the base ini:
+   they are computed ground truth about what the run tests, while
+   the base ini is the statically published ``VIRTWHO_INI_URL``
+   file whose values can lag the compose actually under test (the
+   run-#9 regression: a stale base-ini NEVRA silently beat the
+   computed value under empty-only fallback semantics). When the
+   sidecar carries no value (hand-run local shapes) the base ini's
+   own value stands; credentials keep the empty-only fallback --
+   the sidecar holds no credentials by construction.
 
 CI supply (outside this repository): ``VIRTWHO_INI_URL`` is delivered
 as a *plain* request-time variable by the rhsm-jobs virt-who
@@ -284,6 +294,24 @@ Notes:
   subscription-manager proxy configuration entirely -- because the
   proxy can never route the guest's own pod ports, while external
   egress (the image pulls) keeps riding it.
+* ``TEST_RPMS`` (optional, plain non-secret) is the virt-who RPM URL
+  list the rhsm-jobs pipelines deliver as a request-time Testing
+  Farm variable after parsing Brew UMB messages (the dist-git OSCI
+  gating plan uses the same flow). It carries the **version under
+  test** with strict precedence (owner ruling, 2026-11-21): when
+  set, it always wins -- manual overrides, PR-build testing, gated
+  release builds; when empty, the version under test is the RHEL
+  compose's *own* virt-who. In both cases the prepare phase installs
+  it before any test starts (``install-deps.sh``: ``dnf install`` of
+  the ``TEST_RPMS`` URLs, else of the compose's virt-who), and
+  ``setup-virtwho-test.sh`` additionally caches the same RPM as a
+  file (``virt-who-under-test.rpm`` in the test tree, recorded as
+  ``[virtwho] undertest_rpm`` through the computed sidecar) so the
+  package tests can reinstall and inspect it with every dnf repo
+  disabled. The package under test must NEVER come from the
+  destination's content repo: a registered container-tier host gets
+  its content from the pod, which serves no virt-who packages (the
+  run-#7 regression class).
 * ``VIRTWHO_TEST_REPO`` / ``VIRTWHO_TEST_BRANCH`` (optional, plain
   non-secret) select what ``setup-virtwho-test.sh`` shallow-clones for
   the execute phase (default: the public ``virtwho-test`` repository's
