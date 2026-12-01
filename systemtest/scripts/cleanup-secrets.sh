@@ -57,8 +57,8 @@ if command -v podman > /dev/null 2>&1 && [ -r "$VIRTWHO_CLEANUP_POD_YAML" ]; the
 fi
 
 # Locations, overridable so the self-test can run this REAL script
-# against a sandboxed tree with the same layout (see
-# test-generate-virtwho-ini.sh).
+# against a sandboxed tree with the same layout (the companion
+# self-test suite, branch cct-3162/selftests).
 SHM_DIR=${VIRTWHO_CLEANUP_SHM_DIR:-/dev/shm}
 SSH_KEY_FILE=${VIRTWHO_CLEANUP_SSH_KEY:-"${SHM_DIR}/virtwho-ssh-key"}
 SSH_CONFIG_FILE=${VIRTWHO_CLEANUP_SSH_CONFIG:-/root/.ssh/config}

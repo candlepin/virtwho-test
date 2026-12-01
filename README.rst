@@ -472,11 +472,9 @@ Environment variable                 Purpose
 ``VIRTWHO_INI_URL`` itself is a *plain* (non-secret) Testing Farm
 variable.
 
-Self-test for the generator and the tmpfs/symlink/ssh_config plumbing
-(no real credentials involved; runs on every push and pull request in
-the ``Lint`` workflow's ``selftest`` job, and can be run manually)::
-
-    bash systemtest/scripts/test-generate-virtwho-ini.sh
+The host-side self-tests for the generator/tmpfs plumbing and the
+guest-IP discovery live on the companion branch ``cct-3162/selftests``
+(stacked on this branch; merged immediately after it).
 
 .. _virtwho-test: https://github.com/candlepin/virtwho-test
 .. _Eko: https://github.com/eko999
