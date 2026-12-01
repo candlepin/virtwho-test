@@ -49,10 +49,13 @@ Run: python -m pytest systemtest/selftest/ -v
 """
 
 import configparser
+import http.server
 import importlib.util
+import json
 import os
 import re
 import shutil
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1418,6 +1421,180 @@ class TestVaultRetry:
             "the final failed attempt must raise, not log-and-retry"
         assert fake_vault.addr not in err, \
             "the retry warning leaked the Vault server address"
+
+
+# --- 2h) The Vault-path canary --------------------------------------------
+
+class _GatedVaultHandler(http.server.BaseHTTPRequestHandler):
+    """A fake Vault whose /v1/sys/health path answers only once the
+    server's gate event is set: before that, every health probe is
+    closed WITHOUT a response (a connection-level failure -- the
+    outage-episode stand-in; the same reset mechanism FakeVault uses
+    for its flaky paths). Every request's auth header is recorded so
+    the pins can prove the probe carries no credentials."""
+
+    def log_message(self, *args):
+        pass
+
+    def _record(self):
+        token = self.headers.get("X-Vault-Token")
+        self.server.probe_log.append((self.path, token))
+
+    def do_GET(self):
+        self._record()
+        if self.path == "/v1/sys/health" and not self.server.gate.is_set():
+            self.close_connection = True
+            return
+        if self.path.startswith("/v1/apps/data/cct-ci/virtwho-hypervisors"):
+            body = json.dumps({"data": {"data": {
+                "libvirt_username": "FAKE-vault-libvirt-username"}}})
+            self.send_response(200)
+        else:
+            body = json.dumps({"errors": ["not found"]})
+            self.send_response(404)
+        body = body.encode("utf-8")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestVaultCanary:
+    """The Vault-path canary (CCT-3155 runs #13-#15: multi-burst
+    guest->Vault path-exhaustion episodes, ~50 s -> 10m31s ->
+    17m33 s, widening; 0/12 successful resolutions) converts "die
+    immediately inside an episode" into "wait out the episode, then
+    proceed" for episodes within a bounded, env-tunable budget, and
+    aborts loudly (naming the canary and the waited duration) when
+    the budget is spent -- BEFORE the per-sentinel ladder runs."""
+
+    @pytest.fixture
+    def gated_vault(self):
+        server = http.server.HTTPServer(
+            ("127.0.0.1", 0), _GatedVaultHandler)
+        server.probe_log = []
+        server.gate = threading.Event()
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    @staticmethod
+    def _load_vault_resolve():
+        # the REAL module, loaded fresh (like the retry pins); the
+        # canary knobs ride the resolver's environment, so no
+        # module-level patching is needed
+        spec = importlib.util.spec_from_file_location(
+            "vault_resolve_canary", SCRIPTS_DIR / "vault_resolve.py")
+        vault_resolve = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vault_resolve)
+        return vault_resolve
+
+    @staticmethod
+    def _canary_env(addr, **extra):
+        env = {"VAULT_ADDR": addr, "VAULT_TOKEN": "FAKE-static-token",
+               "VAULT_ALLOW_HTTP": "1",
+               "VIRTWHO_VAULT_CANARY_TIMEOUT": "5",
+               "VIRTWHO_VAULT_CANARY_INTERVAL": "0.05"}
+        env.update(extra)
+        return env
+
+    @pytest.fixture
+    def sentinel_cfg(self):
+        cfg = configparser.ConfigParser()
+        cfg.add_section("libvirt")
+        cfg.set("libvirt", "username",
+                "@vault:apps/cct-ci/virtwho-hypervisors:libvirt_username")
+        return cfg
+
+    def test_canary_waits_out_an_episode_then_resolves(
+            self, gated_vault, sentinel_cfg, capsys):
+        # the episode (~0.5 s here, minutes in production) ends
+        # within the budget: the canary re-probes until the path is
+        # up, then the resolution proceeds through the normal ladder
+        timer = threading.Timer(
+            0.5, gated_vault.gate.set)
+        timer.start()
+        vault_resolve = self._load_vault_resolve()
+        resolver = vault_resolve.VaultResolver(environ=self._canary_env(
+            f"http://127.0.0.1:{gated_vault.server_address[1]}"))
+        count = vault_resolve.resolve_options(
+            sentinel_cfg, [("libvirt", "username")], resolver=resolver)
+        timer.join()
+        assert count == 1
+        assert sentinel_cfg.get("libvirt", "username") == \
+            "FAKE-vault-libvirt-username"
+        err = capsys.readouterr().err
+        assert "the Vault canary cannot reach the Vault endpoint" in err, \
+            "the canary waited silently (no episode diagnostics)"
+        assert "the Vault canary reached the Vault endpoint" in err, \
+            "the recovery was not logged"
+        assert f"127.0.0.1:{gated_vault.server_address[1]}" not in err, \
+            "the canary log leaked the Vault server address"
+
+    def test_canary_probe_carries_no_credentials(self, gated_vault,
+                                                 sentinel_cfg):
+        # connection-level liveness only: no token header, no AppRole
+        # login, no secret read -- the probe can neither leak a
+        # credential nor burn a secret_id use. (The DATA request of
+        # the resolution itself legitimately carries the token; only
+        # the sys/health probes are the canary's.)
+        gated_vault.gate.set()
+        vault_resolve = self._load_vault_resolve()
+        resolver = vault_resolve.VaultResolver(environ=self._canary_env(
+            f"http://127.0.0.1:{gated_vault.server_address[1]}"))
+        vault_resolve.resolve_options(
+            sentinel_cfg, [("libvirt", "username")], resolver=resolver)
+        health_tokens = [token for path, token in gated_vault.probe_log
+                         if path == "/v1/sys/health"]
+        assert health_tokens and all(t is None for t in health_tokens), \
+            "a canary probe carried credentials"
+
+    def test_canary_aborts_loudly_when_the_budget_exhausts(
+            self, gated_vault, sentinel_cfg, capsys):
+        # the episode outlasts the budget: a VaultError naming the
+        # canary and the budget, BEFORE any sentinel fetch -- the
+        # abort must never hang the prepare phase, and the ladder
+        # must not burn its attempts inside a hopeless episode
+        vault_resolve = self._load_vault_resolve()
+        resolver = vault_resolve.VaultResolver(environ=self._canary_env(
+            f"http://127.0.0.1:{gated_vault.server_address[1]}",
+            VIRTWHO_VAULT_CANARY_TIMEOUT="0.3"))
+        with pytest.raises(vault_resolve.VaultError) as excinfo:
+            vault_resolve.resolve_options(
+                sentinel_cfg, [("libvirt", "username")],
+                resolver=resolver)
+        message = str(excinfo.value)
+        assert "the Vault canary" in message
+        assert "budget" in message
+        assert "VIRTWHO_VAULT_CANARY_TIMEOUT" in message, \
+            "the abort does not name the knob that extends the wait"
+        assert "real cure" in message, \
+            "the abort does not state the canary's limits honestly"
+        err = capsys.readouterr().err
+        assert "the Vault canary cannot reach the Vault endpoint" in err
+        assert not any(path.startswith("/v1/apps/data/")
+                       for path, _ in gated_vault.probe_log), \
+            "a sentinel was fetched although the canary aborted first"
+
+    def test_no_sentinels_no_canary_wait(self, sentinel_cfg):
+        # an env-supplied cell (no sentinels among the targets) must
+        # not wait for the Vault path at all: the canary runs only
+        # at SENTINEL resolution. The knob is set tiny so a wrongly
+        # running canary fails fast instead of hanging the suite.
+        vault_resolve = self._load_vault_resolve()
+        resolver = vault_resolve.VaultResolver(environ=self._canary_env(
+            "http://127.0.0.1:9", VIRTWHO_VAULT_CANARY_TIMEOUT="0.2"))
+        sentinel_cfg.set("libvirt", "username", "env-supplied-value")
+        count = vault_resolve.resolve_options(
+            sentinel_cfg, [("libvirt", "username")], resolver=resolver)
+        assert count == 0
+        assert sentinel_cfg.get("libvirt", "username") == \
+            "env-supplied-value"
 
 
 # --- 2b/2c/2e/2f) aliases, warnings, clashes ----------------------------
