@@ -502,8 +502,8 @@ bash-to-pytest conversion is recorded in
 ``systemtest/selftest/mutation-checks.sh`` is the matching
 maintainers' tool: it applies the standing battery of
 security-regression mutations to a throwaway copy of the tree and
-asserts the suite catches every one (local run, ~45 s per entry,
-roughly half an hour -- the entry count is printed by the run
+asserts the suite catches every one (local run, ~50 s per entry,
+about 40 minutes -- the entry count is printed by the run
 itself, never restated here; the battery first proves the unmutated
 suite green on the host). Its fast ``--check-anchors`` mode applies
 every entry and only asserts the anchored text still matches -- a

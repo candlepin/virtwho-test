@@ -14,6 +14,7 @@ Run: python -m pytest systemtest/selftest/ -v
 import http.server
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import threading
@@ -30,6 +31,7 @@ from _utils import (
 PREPARE = SCRIPTS_DIR / "prepare-candlepin.sh"
 CLEANUP = SCRIPTS_DIR / "cleanup-secrets.sh"
 POD_YAML = REPO_ROOT / "systemtest" / "config" / "candlepin-pod.yaml"
+CONTAINER_INI = REPO_ROOT / "systemtest" / "config" / "virtwho-container.ini"
 
 PODMAN_STUB = """\
 #!/bin/bash
@@ -116,6 +118,20 @@ CURL_STUB = """\
 # answers the post-set body (the ACTIVE mode flipped) -- the first
 # GET still sees the baked entitlement-active state.
 printf '%s\\n' "$*" >> "${FAKE_CURL_LOG:?}"
+# The stdin config stream (-K -) is the credential transport under
+# test: with FAKE_CURL_STDIN_LOG set, each -K - invocation's whole
+# stream is recorded after a marker line, so the suite can pin the
+# exact config text curl was fed. Only -K - invocations consume
+# stdin, and those the script always pipe-feeds (curl_auth_config
+# on the left side), so the read always ends at the writer's EOF.
+if [ -n "${FAKE_CURL_STDIN_LOG:-}" ]; then
+  case " $* " in
+    *" -K - "*)
+      printf '=== -K - stdin ===\\n' >> "${FAKE_CURL_STDIN_LOG:?}"
+      cat >> "${FAKE_CURL_STDIN_LOG:?}"
+      ;;
+  esac
+fi
 DEFAULT_STATUS='__STATUS_BODY__'
 DEFAULT_OWNERS='__OWNERS_BODY__'
 SCA_SET_OWNERS='__SCA_OWNERS_BODY__'
@@ -257,6 +273,9 @@ def stubbed(sandbox):
         # the curl stub's org-state file (created by a successful
         # SCA-activation PUT; absent = the baked entitlement state)
         "FAKE_CURL_STATE": str(sandbox / "curl-org-state"),
+        # the curl stub's -K - stdin capture (the recorded config
+        # stream of every credential-bearing invocation)
+        "FAKE_CURL_STDIN_LOG": str(sandbox / "curl-stdin.log"),
         "FAKE_CA_TRUST_LOG": str(sandbox / "ca-trust.log"),
         "FAKE_TIMEOUT_LOG": str(sandbox / "timeout.log"),
         "VIRTWHO_PREPARE_INSTALL_DIR": str(install_dir),
@@ -1028,6 +1047,84 @@ class TestScaActivation:
         assert "re-reading the org" in proc.stderr
         assert not (stubbed.install_dir /
                     ".virtwho-candlepin-ready").exists()
+
+
+class TestCurlAuthConfigEscaping:
+    """Punch item 5 of the #299 split review (the auditor's): the
+    curl_auth_config helper escapes both `"` and `\\` of the
+    ini-sourced credential with backslashes before it rides curl's
+    stdin config stream (-K -) -- backslashes FIRST, then quotes, so
+    the escape the quote pass introduces is not itself doubled (a
+    quote-first order would double the quote-escape's own backslash,
+    leaving a bare quote that terminates the line). The synthetic
+    baked account (testuser1) carries neither special, so the
+    encoding is unobservable in every other pin: nothing held the
+    contract a REAL credential depends on -- that a value carrying
+    either can neither terminate the config line nor corrupt it."""
+
+    def test_hostile_credential_round_trips_as_one_config_line(
+            self, stubbed):
+        # a credential carrying BOTH specials, in BOTH fields (the
+        # colon-free shape keeps the user:pass split unambiguous)
+        user = 'te"st\\user'
+        password = 'pa"ss\\word'
+        # The credential source (the container ini) is resolved
+        # SCRIPT_DIR-relative and has no env knob, so the pin runs a
+        # test-time copy of the REAL script + lib.sh in a sandbox
+        # tree carrying a hostile-credential overlay of the REAL ini
+        # (only the username/password lines swapped). The copy is
+        # made from the files under test, so a mutated source flows
+        # through it -- the battery's discipline holds.
+        scripts = stubbed.sandbox / "scripts"
+        config = stubbed.sandbox / "config"
+        scripts.mkdir()
+        config.mkdir()
+        shutil.copy(PREPARE, scripts / "prepare-candlepin.sh")
+        shutil.copy(SCRIPTS_DIR / "lib.sh", scripts / "lib.sh")
+        overlay = CONTAINER_INI.read_text()
+        overlay = re.sub(r"(?m)^username=.*$",
+                         lambda _: "username=" + user, overlay)
+        overlay = re.sub(r"(?m)^password=.*$",
+                         lambda _: "password=" + password, overlay)
+        (config / "virtwho-container.ini").write_text(overlay)
+        # the pod manifest is SCRIPT_DIR-relative in the copy too:
+        # the documented self-test knob points it at the real one
+        env = dict(stubbed.env)
+        env["VIRTWHO_CANDLEPIN_POD_YAML"] = str(POD_YAML)
+        proc = run(["bash", scripts / "prepare-candlepin.sh"],
+                   env=env, unset=("VIRTWHO_DESTINATION",))
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        # the hostile credential is inert to the deploy itself: the
+        # stubs answer the probe, the SCA activation and its
+        # verification, so the marker lands
+        assert (stubbed.install_dir /
+                ".virtwho-candlepin-ready").exists()
+        # every -K - invocation was fed exactly ONE well-formed,
+        # correctly escaped config line (the expected bytes: each
+        # credential backslash doubled, each quote backslashed --
+        # in that order)
+        expected = 'user = "te\\"st\\\\user:pa\\"ss\\\\word"\n'
+        recorded = (stubbed.sandbox / "curl-stdin.log").read_text()
+        streams = recorded.split("=== -K - stdin ===\n")[1:]
+        assert streams, \
+            "no -K - config stream reached curl (the credential " \
+            "never rode the stdin transport)"
+        bad = [stream for stream in streams if stream != expected]
+        assert not bad, (
+            "a -K - config stream was not exactly the ONE escaped "
+            f"config line {expected!r}: {bad!r} -- the credential "
+            "was emitted raw, under-escaped or escaped in the "
+            "wrong order")
+        # well-formed means it round-trips: curl's config unquoting
+        # (\\ -> \, \" -> ") decodes the line back to the ORIGINAL
+        # credential -- the property that makes the line unable to
+        # terminate early or splice a second one
+        inner = re.fullmatch(r'user = "(.*)"',
+                             expected.rstrip("\n"))
+        assert inner, "the config line is not a quoted user = line"
+        assert re.sub(r"\\(.)", r"\1", inner.group(1)) \
+            == user + ":" + password, \
+            "the escaped line does not decode back to the credential"
 
 
 class TestCaPathFallback:
