@@ -196,6 +196,10 @@ PYEOF
 )
 
 HYP=${HYPERVISOR:-esx}
+# Normalize: the case gate below (and the handler list generally) is
+# lowercase; an env-supplied AHV/Hyper-V/LibVirt must not silently
+# skip discovery (the generator lower-cases the same value).
+HYP=$(printf '%s' "$HYP" | tr '[:upper:]' '[:lower:]')
 if [ "$HYP" = "libvirt" ]; then
     # Read the hypervisor coordinates from the same ini path the
     # fixup above wrote ($INI_FILE -- the tmpfs target when the
@@ -296,6 +300,28 @@ if [ "$HYP" = "libvirt" ]; then
             || echo "WARNING: SSH to $HYP_SERVER failed (tests may fail)"
     fi
 fi
+
+# --- Per-run guest-IP discovery (ahv/hyperv/libvirt) ---
+# The guests inside these hypervisors receive DHCP addresses, so a
+# static guest_ip in the sanitized base ini goes stale. Resolve the
+# current address from the hypervisor's own management plane and patch
+# guest_ip in the ini; the ini value is kept when discovery fails.
+# Runs after the libvirt SSH-trust setup above so key-based ssh is
+# available, and before pytest so the ssh_guest fixture (which connects
+# to guest_ip at session setup) sees the fresh value. ANY failure of
+# the discovery (non-zero exit, a parse error on a hand-edited ini) is
+# a warning naming the fallback -- never a run-aborting error under
+# set -e: the ini's existing guest_ip is kept and pytest still runs.
+# Hard failures stay reserved for the documented fail-closed cases in
+# the generator (no credentials + active sentinels), which runs in the
+# prepare phase, before this script.
+case "$HYP" in
+    ahv | hyperv | libvirt)
+        if ! bash "${SCRIPT_DIR}/discover-guest-ips.sh" "$INI_FILE" "$HYP"; then
+            echo "WARNING: guest-IP discovery failed; keeping the ini's existing guest_ip and continuing" >&2
+        fi
+        ;;
+esac
 
 # --- pod-destination proxy bypass ---------------------------------
 # The tmt environment exports HTTPS_PROXY to every command and sets
