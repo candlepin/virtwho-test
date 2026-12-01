@@ -82,6 +82,37 @@ class TestVacuousGreenGuard:
         proc = run(["bash", ASSERT_TIER, ini, tree])
         assert proc.returncode == 0, proc.stderr
 
+    def test_missing_ini_fails_the_guard(self, sandbox):
+        # review-299 blocker 2: a guard whose purpose is preventing
+        # vacuous greens must not vacuously no-op when it cannot read
+        # its own input. A missing ini previously parsed to an empty
+        # tier through the process substitution (invisible to set -e)
+        # and exited 0 -- the exact no-op class the guard exists to
+        # prevent. An unreadable ini is NOT the same case as "option
+        # absent from a readable one" (which stays exit 0 above).
+        tree = sandbox / "tree"
+        tree.mkdir()
+        proc = run(["bash", ASSERT_TIER,
+                    sandbox / "absent.ini", tree])
+        assert proc.returncode == 1
+        assert "not readable" in proc.stderr
+        assert "LESSON-04" in proc.stderr
+
+    def test_unparseable_ini_fails_the_guard(self, sandbox):
+        # a malformed ini must fail the guard red, never read as
+        # "option absent" and exit 0: ini_read writes one NUL per
+        # requested option when configparser accepts the file and
+        # NOTHING when it rejects it, so the empty TIER array is the
+        # parse-failure signal
+        ini = sandbox / "virtwho.ini"
+        ini.write_text("destination=container\n"
+                       "register=rhsm\n")  # no section header
+        tree = sandbox / "tree"
+        tree.mkdir()
+        proc = run(["bash", ASSERT_TIER, ini, tree])
+        assert proc.returncode == 1
+        assert "could not parse" in proc.stderr
+
     def test_run_tests_invokes_the_guard_before_pytest(self):
         # source-level pin (run-tests.sh cannot run hermetically): the
         # guard runs before pytest, and bootc container-build contexts

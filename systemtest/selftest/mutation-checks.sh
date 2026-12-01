@@ -12,8 +12,8 @@
 # matches (the code drifted) is a loud error, never a silently green
 # run; a mutation the suite survives is a MISS and fails this script.
 #
-# Not wired into the Lint workflow on purpose: 39 full suite runs
-# (~30 minutes locally, ~45 s per run). Run it manually before
+# Not wired into the Lint workflow on purpose: 45 full suite runs
+# (~35 minutes locally, ~45 s per run). Run it manually before
 # touching systemtest/scripts/:
 #
 #     bash systemtest/selftest/mutation-checks.sh
@@ -270,7 +270,9 @@ BATTERY = [
      "the vacuous-green guard exits 0 on a missing marker (a broken "
      "container tier reports green with skips again)",
      "systemtest/scripts/assert-candlepin-tier.sh",
+     "must FAIL the run, not report green with skips (rhsm-qe LESSON-04).\" >&2\n"
      "    exit 1",
+     "must FAIL the run, not report green with skips (rhsm-qe LESSON-04).\" >&2\n"
      "    exit 0",
      False),
     # 19) plan-ordering revert: the candlepin deploy back BEFORE
@@ -340,14 +342,8 @@ BATTERY = [
      "parse-only check (an entitlement-active org passes again -- "
      "the probe-vs-register asymmetry re-introduced)",
      "systemtest/scripts/prepare-candlepin.sh",
-     "    if active != \"org_environment\":\n"
-     "        drift.append(f\"the org '{org}' active content access mode is \"\n"
-     "                     f\"{active!r}, not 'org_environment' (username/\"\n"
-     "                     \"password registration requires the ACTIVE mode)\")\n",
-     "    if active is None:\n"
-     "        drift.append(f\"the org '{org}' active content access mode is \"\n"
-     "                     f\"{active!r}, not 'org_environment' (username/\"\n"
-     "                     \"password registration requires the ACTIVE mode)\")\n",
+     "    if parsed and active != \"org_environment\":\n",
+     "    if parsed and active is None:\n",
      False),
     # 23) undertest precedence flip : the version-under-test cache
     # ignores TEST_RPMS -- the compose download runs even in gating
@@ -501,6 +497,82 @@ BATTERY = [
       "SSH_BASE_OPTS=(-o StrictHostKeyChecking=no -o ConnectTimeout=10 -o LogLevel=ERROR)",
       "SSH_BASE_OPTS=(-o StrictHostKeyChecking=no -o LogLevel=ERROR)",
       False),
+    # 36) guard-readability removal (review-299 blocker 2): the
+    # vacuous-green guard no-ops vacuously again when its own input
+    # is unreadable -- a missing ini reads as "option absent" and
+    # exits 0 through the invisible process-substitution failure.
+    ("guard-readability-removal",
+     "the guard's unreadable-ini check removed (a missing ini "
+     "silently no-ops the vacuous-green guard again)",
+     "systemtest/scripts/assert-candlepin-tier.sh",
+     "if [ ! -r \"$INI_FILE\" ]; then\n"
+     "    echo \"ERROR: the ini ${INI_FILE} is not readable -- the vacuous-green guard cannot read the tier record. An unreadable ini must FAIL the guard, never read as 'option absent' (which would silently no-op it; rhsm-qe LESSON-04).\" >&2\n"
+     "    exit 1\n"
+     "fi\n",
+     ":\n",
+     False),
+    # 37) guard-parse removal (review-299 blocker 2): an unparseable
+    # ini reads as "option absent" again -- the empty ini_read
+    # output (configparser rejected the file) is indistinguishable
+    # from absent options without the explicit array check.
+    ("guard-parse-removal",
+     "the guard's unparseable-ini check removed (a malformed ini "
+     "silently no-ops the vacuous-green guard again)",
+     "systemtest/scripts/assert-candlepin-tier.sh",
+     "if [ \"${#TIER[@]}\" -eq 0 ]; then",
+     "if false; then",
+     False),
+    # 38) prepare tier-source revert (review-299 blocker 3): prepare
+    # reads the tier from the environment again -- a split-context
+    # invocation (ini regenerated stage, env still container)
+    # deploys no pod while the guard fails the run for the marker.
+    ("prepare-tier-source-revert",
+     "prepare reads the tier from VIRTWHO_DESTINATION again (the "
+     "ini record no longer wins -- the two-sources divergence is "
+     "back)",
+     "systemtest/scripts/prepare-candlepin.sh",
+     "if [ -n \"$INI_TIER\" ]; then\n"
+     "    DESTINATION=$INI_TIER\n",
+     "if false; then\n"
+     "    DESTINATION=$INI_TIER\n",
+     False),
+    # 39) best-effort revert (review-299 blocker 1): a failed
+    # host-configuration write hard-fails the tmt prepare phase
+    # again -- the exact contract violation the header promises
+    # cannot happen (a non-root guest, a read-only /etc).
+    ("best-effort-revert",
+     "best_effort re-raises the write failure (a non-root guest or "
+     "read-only /etc hard-fails tmt prepare again)",
+     "systemtest/scripts/prepare-candlepin.sh",
+     "    if ! \"$@\"; then\n"
+     "        echo \"WARNING: ${what} failed (non-root, a read-only /etc or an SELinux denial?); continuing -- the final TLS-verified curl below decides the tier\" >&2\n"
+     "    fi\n",
+     "    \"@\"\n"
+     "    echo \"WARNING: ${what} failed\" >&2\n",
+     False),
+    # 40) hosts-correction revert (review-299 additional finding):
+    # a stale ::1 or wrong-IP candlepin line is appended past again
+    # -- glibc's first match keeps resolving the name to the stale
+    # address after the duplicate.
+    ("hosts-correction-revert",
+     "the stale candlepin token survives its line (the wrong-IP/"
+     "stale-form mapping wins glibc's first match again)",
+     "systemtest/scripts/prepare-candlepin.sh",
+     "            remaining = [w for w in words(line) if w != \"candlepin\"]\n",
+     "            remaining = words(line)\n",
+     False),
+    # 41) canary-wiring removal (the Vault fold-in): resolution
+    # entry no longer waits out a path-exhaustion episode -- the
+    # per-sentinel ladder burns inside it again (the runs #13-#15
+    # class: 0/12 resolutions, four cells at a time).
+    ("canary-wiring-removal",
+     "resolve_options stops invoking the canary (a run whose "
+     "resolution starts inside a Vault-path outage episode dies "
+     "there again)",
+     "systemtest/scripts/vault_resolve.py",
+     "        resolver.canary()\n",
+     "        pass\n",
+     False),
 ]
 
 

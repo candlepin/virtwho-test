@@ -365,7 +365,10 @@ class TestPrepareSkips:
         proc = run_prepare(stubbed, env={"VIRTWHO_DESTINATION": "stage"},
                            unset=())
         assert proc.returncode == 0, proc.stderr
-        assert "SKIP: VIRTWHO_DESTINATION=stage" in proc.stdout
+        # the skip names the tier AND its source (the ini record or
+        # the environment fallback -- the single-source contract)
+        assert "SKIP: the destination tier is stage" in proc.stdout
+        assert "VIRTWHO_DESTINATION environment fallback" in proc.stdout
         assert not (stubbed.install_dir /
                     ".virtwho-candlepin-ready").exists()
         assert not (stubbed.sandbox / "podman.log").exists(), \
@@ -408,6 +411,184 @@ class TestPrepareSkips:
         assert "could not be pulled" in proc.stderr
         assert not (stubbed.install_dir /
                     ".virtwho-candlepin-ready").exists()
+
+
+class TestTierRecordSource:
+    """The tier is read from the ini's [job] destination -- the SAME
+    single source the vacuous-green guard, tests/conftest.py and
+    run-tests.sh's no_proxy block read -- with VIRTWHO_DESTINATION
+    as the fallback only when the ini carries no record (the
+    review-299 blocker-3 split-context divergence: a prepare reading
+    the environment while everything downstream reads the ini can
+    deploy no pod and still fail the run for the missing marker)."""
+
+    def test_ini_record_wins_over_the_environment(self, stubbed):
+        # the split-context shape: the ini says stage, the stale
+        # environment still says container -- the ini wins, no pod
+        stubbed.install_dir.mkdir(parents=True, exist_ok=True)
+        (stubbed.install_dir / "virtwho.ini").write_text(
+            "[job]\ndestination=stage\n")
+        proc = run_prepare(stubbed,
+                           env={"VIRTWHO_DESTINATION": "container"},
+                           unset=())
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "SKIP: the destination tier is stage" in proc.stdout
+        assert "[job] destination record" in proc.stdout, \
+            "the skip does not name the ini as the tier source"
+        assert not (stubbed.sandbox / "podman.log").exists(), \
+            "podman was invoked although the ini selects the " \
+            "stage tier"
+
+    def test_environment_falls_back_when_ini_has_no_record(self, stubbed):
+        # a readable ini WITHOUT [job] destination: the documented
+        # fallback is the environment variable
+        stubbed.install_dir.mkdir(parents=True, exist_ok=True)
+        (stubbed.install_dir / "virtwho.ini").write_text(
+            "[job]\nhypervisor=libvirt\n")
+        proc = run_prepare(stubbed,
+                           env={"VIRTWHO_DESTINATION": "stage"},
+                           unset=())
+        assert proc.returncode == 0, proc.stderr
+        assert "SKIP: the destination tier is stage" in proc.stdout
+        assert "VIRTWHO_DESTINATION environment fallback" in proc.stdout
+        assert not (stubbed.sandbox / "podman.log").exists()
+
+    def test_ini_container_record_deploys_without_the_env_var(self, stubbed):
+        # the mirror case: the ini selects container and no env var
+        # is set at all -- the deploy proceeds from the ini record
+        stubbed.install_dir.mkdir(parents=True, exist_ok=True)
+        (stubbed.install_dir / "virtwho.ini").write_text(
+            "[job]\ndestination=container\nregister=rhsm\n")
+        proc = run_prepare(stubbed)
+        assert proc.returncode == 0, proc.stderr
+        assert (stubbed.install_dir /
+                ".virtwho-candlepin-ready").exists()
+
+
+class TestHostsEntryCorrection:
+    """Idempotence covers EVERY mapping of the name (review-299):
+    glibc resolves a name from the FIRST hosts line that carries it,
+    so a stale ::1 or wrong-IP candlepin entry would keep winning
+    after a bare append. Such lines are corrected, not duplicated."""
+
+    def test_wrong_ip_mapping_is_replaced_not_duplicated(self, stubbed):
+        stubbed.hosts.write_text(
+            "127.0.0.1 localhost\n"
+            "192.0.2.55 candlepin\n")
+        proc = run_prepare(stubbed)
+        assert proc.returncode == 0, proc.stderr
+        lines = stubbed.hosts.read_text().splitlines()
+        assert lines[0] == "127.0.0.1 localhost", \
+            "an unrelated hosts line was rewritten"
+        assert "192.0.2.55 candlepin" not in lines, \
+            "the stale wrong-IP mapping survived"
+        assert lines.count("127.0.0.1 candlepin") == 1, \
+            "the canonical entry is absent or duplicated"
+
+    def test_stale_ipv6_mapping_is_corrected(self, stubbed):
+        # '::1 localhost candlepin' is the classic stale form: the
+        # candlepin token is removed (localhost's v6 mapping kept),
+        # the canonical v4 entry ensured
+        stubbed.hosts.write_text("::1 localhost candlepin\n")
+        proc = run_prepare(stubbed)
+        assert proc.returncode == 0, proc.stderr
+        lines = stubbed.hosts.read_text().splitlines()
+        assert "::1 localhost" in lines, \
+            "localhost's v6 mapping was lost in the correction"
+        assert "candlepin" not in lines[0].split()[1:], \
+            "the stale token survived on the v6 line"
+        assert lines.count("127.0.0.1 candlepin") == 1
+
+    def test_canonical_entry_with_stale_twin_is_cleaned(self, stubbed):
+        # both a canonical and a stale mapping: the stale twin is
+        # removed and the canonical line is NOT duplicated
+        stubbed.hosts.write_text(
+            "127.0.0.1 candlepin\n::1 candlepin\n")
+        proc = run_prepare(stubbed)
+        assert proc.returncode == 0, proc.stderr
+        assert stubbed.hosts.read_text().splitlines() == \
+            ["127.0.0.1 candlepin"]
+
+    def test_canonical_entry_needs_no_write(self, stubbed):
+        # candlepin as a LATER token of an existing 127.0.0.1 line is
+        # already correct: the file is left byte-identical (no
+        # rewrite, hence no spurious best-effort warning on a
+        # read-only file that already carries the right mapping)
+        stubbed.hosts.write_text("127.0.0.1 localhost candlepin\n")
+        before = stubbed.hosts.read_text()
+        proc = run_prepare(stubbed)
+        assert proc.returncode == 0, proc.stderr
+        assert stubbed.hosts.read_text() == before, \
+            "an already-canonical mapping was rewritten"
+        assert "WARNING" not in proc.stderr
+
+    def test_hosts_write_failure_warns_and_the_tls_gate_decides(
+            self, stubbed):
+        # the blocker-1 class on the hosts write itself: a hosts
+        # file that cannot be written (here: a directory stands in
+        # for an unwritable file) warns, never hard-fails prepare
+        stubbed.env.pop("VIRTWHO_CANDLEPIN_HOSTS_FILE")
+        unwritable = stubbed.sandbox / "unwritable-hosts"
+        unwritable.mkdir()
+        proc = run_prepare(stubbed,
+                           env={"VIRTWHO_CANDLEPIN_HOSTS_FILE":
+                                str(unwritable)})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "could not configure the candlepin entry" in proc.stderr
+        assert "final TLS-verified curl below decides the tier" \
+            in proc.stderr
+        # the TLS gate (the stubbed curl) still passed: the deploy
+        # completes and the marker lands
+        assert (stubbed.install_dir /
+                ".virtwho-candlepin-ready").exists()
+
+
+class TestHostConfigBestEffort:
+    """The host-configuration writes are best-effort (review-299
+    blocker 1): a non-root guest, a read-only /etc or an SELinux
+    denial must WARN, never hard-fail the tmt prepare phase -- the
+    final TLS-verified curl is the gate that decides the tier."""
+
+    @pytest.fixture
+    def failing_install(self, stubbed):
+        # a failing install(1) stub: every CA write refuses, the
+        # class a non-root guest hits
+        write_executable(
+            stubbed.bin_dir / "install",
+            "#!/bin/bash\n"
+            "# Fake install: refuse every write.\n"
+            "exit 1\n")
+        return stubbed
+
+    def test_failed_ca_write_warns_and_the_gate_decides(
+            self, failing_install):
+        # the write fails, the warning names it, and the TLS-verified
+        # curl (the stub answers 200) still gates the tier green:
+        # the marker lands
+        proc = run_prepare(failing_install)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "WARNING: installing the pod CA into" in proc.stderr
+        assert "final TLS-verified curl below decides the tier" \
+            in proc.stderr
+        assert (failing_install.install_dir /
+                ".virtwho-candlepin-ready").exists(), \
+            "a failed host-config write hard-failed or " \
+            "wrongly skipped the deploy"
+
+    def test_failed_ca_write_plus_failed_gate_skips_loudly(
+            self, failing_install):
+        # the same failed write WITH the TLS gate failing (the real
+        # consequence of a CA that did not land): the loud skip with
+        # the symmetric pod teardown, never a marker
+        proc = run_prepare(failing_install,
+                           env={"FAKE_CURL_EXIT_CODE": "1"})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "failed TLS/hostname verification" in proc.stderr
+        assert not (failing_install.install_dir /
+                    ".virtwho-candlepin-ready").exists()
+        log = (failing_install.sandbox / "podman.log").read_text()
+        assert "play kube --down" in log, \
+            "the gated-skip path orphaned the pod"
 
 
 class TestReadinessSemantics:
@@ -475,10 +656,13 @@ class TestProxyBypass:
         # script text carries --noproxy. All of the script's curls
         # are pod-facing BY DESIGN; an external curl must never be
         # added without revisiting this invariant (and must not
-        # carry the bypass).
+        # carry the bypass). Message lines (echo'd warnings and
+        # banners that merely MENTION the verified curl) are not
+        # invocations and are excluded.
         joined = PREPARE.read_text().replace("\\\n", " ")
         code_lines = [line for line in joined.splitlines()
-                      if not line.lstrip().startswith("#")]
+                      if not line.lstrip().startswith("#")
+                      and not line.lstrip().startswith("echo ")]
         curl_lines = [line for line in code_lines
                       if re.search(r"\bcurl\b", line)]
         assert curl_lines, "no curl invocation found in the script"
