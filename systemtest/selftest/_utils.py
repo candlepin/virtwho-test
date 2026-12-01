@@ -2,11 +2,12 @@
 
 Pure, pytest-free helpers used by conftest.py and the test modules.
 The scripts under test stay BASH -- these helpers only invoke them
-hermetically: mktemp sandboxes under /dev/shm (tmpfs, so the
-secret-bearing inis never touch real disk), `env -u`-style variable
-hygiene and PATH-injected command stubs. All values used by the
-tests are dummies (non-secret, non-real): example.com /
-example.invalid names, TEST-NET-1/2/3 addresses, FAKE-* payloads.
+hermetically: mktemp sandboxes under /dev/shm or the tmpfs
+VIRTWHO_SELFTEST_SHM names (tmpfs, so the secret-bearing inis never
+touch real disk), `env -u`-style variable hygiene and PATH-injected
+command stubs. All values used by the tests are dummies
+(non-secret, non-real): example.com / example.invalid names,
+TEST-NET-1/2/3 addresses, FAKE-* payloads.
 """
 
 import configparser
@@ -28,13 +29,70 @@ REPO_ROOT = SCRIPTS_DIR.parents[1]
 
 # Like the bash self-tests before it, the suite sandboxes under
 # /dev/shm: the generated inis carry dummy credentials and must never
-# land on real disk.
-SHM_DIR = "/dev/shm"
+# land on real disk. VIRTWHO_SELFTEST_SHM points the whole harness at
+# another tmpfs: /dev/shm is mounted noexec on some hosts (Docker's
+# default among them), and every stub below is a script WRITTEN INTO
+# the sandbox and exec'd through PATH, so the sandbox tmpfs must be
+# exec-mounted. conftest.py fails the session once, with the override
+# hint, when it is not (see shm_exec_problem).
+SHM_DIR = os.environ.get("VIRTWHO_SELFTEST_SHM", "/dev/shm")
 
 
 def shm_workdir():
-    """A fresh unpredictable sandbox directory under /dev/shm."""
+    """A fresh unpredictable sandbox directory under SHM_DIR."""
     return Path(tempfile.mkdtemp(prefix="virtwho-selftest.", dir=SHM_DIR))
+
+
+def shm_exec_problem(shm_dir=None, probe_mode=0o755):
+    """Why the sandbox tmpfs cannot host exec'd stubs, or None.
+
+    The session preflight (conftest.py's pytest_configure) calls this
+    once, before any test: it writes a one-line probe script under
+    *shm_dir* (the module SHM_DIR by default), chmods it *probe_mode*
+    and runs it. On a noexec mount the exec is denied with EACCES --
+    the same errno a missing x-bit raises, which is what makes the
+    noexec failure testable without root (test_shm_preflight.py
+    passes a non-executable probe_mode; a real noexec mount would
+    need privileges to create). Every other failure shape (an
+    unwritable dir, a hung or misbehaving probe) is reported with
+    the same override hint so the session dies once with a clear
+    cause instead of as dozens of cascading FileNotFoundError noise:
+    the scripts under test swallow the stub's PermissionError behind
+    their own 2>/dev/null, so the tests would otherwise blame the
+    stub's missing log file.
+    """
+    where = Path(shm_dir) if shm_dir is not None else Path(SHM_DIR)
+    try:
+        work = tempfile.mkdtemp(
+            prefix="virtwho-selftest-probe.", dir=where)
+    except OSError as exc:
+        return (f"cannot create a sandbox under {where} ({exc}); "
+                "set VIRTWHO_SELFTEST_SHM to a writable tmpfs")
+    try:
+        probe = Path(work) / "probe.sh"
+        probe.write_text("#!/bin/sh\necho probe-ok\n")
+        os.chmod(probe, probe_mode)
+        try:
+            proc = subprocess.run(
+                [str(probe)], check=False, capture_output=True,
+                text=True, timeout=30)
+        except PermissionError:
+            return (f"{where} is mounted noexec; set "
+                    "VIRTWHO_SELFTEST_SHM to an exec tmpfs -- the "
+                    "suite's PATH-injected stubs are scripts exec'd "
+                    "from their sandboxes and cannot run there")
+        except subprocess.TimeoutExpired:
+            return (f"a probe under {where} hung; set "
+                    "VIRTWHO_SELFTEST_SHM to a healthy tmpfs")
+        if proc.returncode != 0 or "probe-ok" not in proc.stdout:
+            detail = proc.stderr.strip() or "no output"
+            return (f"a probe under {where} exited "
+                    f"{proc.returncode} ({detail}); set "
+                    "VIRTWHO_SELFTEST_SHM to a tmpfs that can run "
+                    "scripts")
+        return None
+    finally:
+        rmtree(work)
 
 
 # The name families the scripts under test read as knobs: removed
