@@ -4,9 +4,12 @@ The tests under this directory exercise the REAL bash scripts of
 systemtest/scripts/ (generate-virtwho-ini.sh, discover-guest-ips.sh,
 cleanup-secrets.sh, prepare-kubevirt.sh, install-deps.sh and the
 run-tests.sh behaviors that can run hermetically) inside throwaway
-sandboxes under /dev/shm, with PATH-injected command stubs and a
-loopback fake Vault where needed: no network egress, no real
-credentials -- every value is an RFC 2606/5737 dummy.
+sandboxes under /dev/shm (or the exec tmpfs VIRTWHO_SELFTEST_SHM
+names -- a session preflight fails once, with the override hint,
+when the sandbox tmpfs cannot host the exec'd PATH-injected stubs),
+with PATH-injected command stubs and a loopback fake Vault where
+needed: no network egress, no real credentials -- every value is an
+RFC 2606/5737 dummy.
 
 This is a host-side harness, deliberately placed OUTSIDE tests/:
 tests/conftest.py carries session-scoped guest fixtures (ssh_guest
@@ -30,7 +33,32 @@ import pytest
 pytest.register_assert_rewrite("_utils")
 
 # (imported after register_assert_rewrite on purpose -- see above)
-from _utils import REPO_ROOT, rmtree, shm_workdir, unexpected_skips
+from _utils import (
+    REPO_ROOT,
+    rmtree,
+    shm_exec_problem,
+    shm_workdir,
+    unexpected_skips,
+)
+
+# --- the sandbox preflight (Snyder #301 review P1) ------------------------
+# Every stub in this harness is a script WRITTEN INTO a /dev/shm
+# sandbox and exec'd through PATH. On a host whose /dev/shm is
+# mounted noexec (Docker's default; some Fedora hosts) that exec is
+# denied with EACCES -- which the scripts under test then swallow
+# behind their own 2>/dev/null, so the failures surface as dozens
+# of cascading FileNotFoundError noise blaming the stubs' missing
+# log files. This preflight runs ONE probe before anything else and
+# fails the session ONCE with the actual cause and the override
+# (VIRTWHO_SELFTEST_SHM, honored by _utils.SHM_DIR), instead of
+# letting every sandbox-using test die misattributed.
+
+
+def pytest_configure(config):
+    problem = shm_exec_problem()
+    if problem:
+        raise pytest.UsageError(
+            f"selftest sandbox preflight: {problem}")
 
 # --- the selftest job's own vacuous-green guard -------------------------
 # `python -m pytest systemtest/selftest/ -v` (the Lint selftest job)
@@ -82,7 +110,8 @@ def pytest_sessionfinish(session, exitstatus):
 
 @pytest.fixture
 def sandbox():
-    """A fresh mktemp sandbox under /dev/shm (tmpfs), removed after."""
+    """A fresh mktemp sandbox under the harness tmpfs (SHM_DIR),
+    removed after."""
     work = shm_workdir()
     try:
         yield work
