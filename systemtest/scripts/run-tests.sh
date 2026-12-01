@@ -3,26 +3,16 @@
 # to TMT_PLAN_DATA for preservation.
 set -euo pipefail
 
-# [job] plan-level aliases (review PR297-09): when the plan-level
-# HYPERVISOR/REGISTER/RHEL_COMPOSE variable is unset, promote the
-# prefixed VIRTWHO_JOB_* value into it BEFORE any ${VAR:-default}
-# evaluation below (the ini regeneration, the libvirt SSH-trust
-# branch, the summary banner) so the alias and the scripts agree
-# end-to-end. VIRTWHO_JOB_HYPERVISOR is lower-cased to match the
-# handler list. A set plan-level variable is never overridden; the
-# generator warns when it disagrees with the alias.
-if [ -z "${HYPERVISOR:-}" ] && [ -n "${VIRTWHO_JOB_HYPERVISOR:-}" ]; then
-    HYPERVISOR=$(printf '%s' "$VIRTWHO_JOB_HYPERVISOR" | tr '[:upper:]' '[:lower:]')
-    export HYPERVISOR
-fi
-if [ -z "${REGISTER:-}" ] && [ -n "${VIRTWHO_JOB_REGISTER:-}" ]; then
-    REGISTER="$VIRTWHO_JOB_REGISTER"
-    export REGISTER
-fi
-if [ -z "${RHEL_COMPOSE:-}" ] && [ -n "${VIRTWHO_JOB_RHEL_COMPOSE:-}" ]; then
-    RHEL_COMPOSE="$VIRTWHO_JOB_RHEL_COMPOSE"
-    export RHEL_COMPOSE
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
+
+# [job] plan-level aliases, single-sourced in
+# lib.sh: promote VIRTWHO_JOB_* into the plan-level variables BEFORE
+# any ${VAR:-default} evaluation below (the ini regeneration, the
+# libvirt SSH-trust branch, the summary banner) so the alias and the
+# scripts agree end-to-end.
+promote_job_aliases
 
 is_bootc() {
   # Check IMAGE_MODE env var first (set by the TMT plan / Jenkins job),
@@ -76,11 +66,23 @@ chmod 600 /root/.ssh/config
 # at the tmpfs SSH key; it holds no secret itself.
 
 # Ensure password auth is enabled (RHEL 10+ drop-in configs may override sshd_config)
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=sshd-dropin.sh
 source "${SCRIPT_DIR}/sshd-dropin.sh"
 
-echo "REDACTED_CCT_3169" | passwd --stdin root
+# Set the guest root password the suite itself uses (the virt-who
+# host IS this guest): take the VIRTWHO_VIRTWHO_PASSWORD secret when
+# delivered, otherwise generate a random per-run value -- there is no
+# default, so nothing published can log in as root here. The value
+# reaches passwd via stdin and the ini merge below via the
+# environment, never argv.
+if [ -n "${VIRTWHO_VIRTWHO_PASSWORD:-}" ]; then
+    GUEST_ROOT_PASS="$VIRTWHO_VIRTWHO_PASSWORD"
+    echo "Using the guest root password from VIRTWHO_VIRTWHO_PASSWORD"
+else
+    GUEST_ROOT_PASS=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+    echo "Generated a random per-run guest root password (no default)"
+fi
+printf '%s\n' "$GUEST_ROOT_PASS" | passwd --stdin root
 ssh-keygen -A 2>/dev/null || true
 systemctl restart sshd
 
@@ -113,8 +115,9 @@ if [ -f .virtwho-ini-generated ]; then
     # is strictly better than the raw alias re-read from the env). The
     # guest root account (username/password, set by this script) is
     # filled in as a default when the env provides none.
-    python3 - /dev/shm/virtwho.ini .virtwho-computed.ini <<'PYEOF'
+    GUEST_ROOT_PASS="$GUEST_ROOT_PASS" python3 - /dev/shm/virtwho.ini .virtwho-computed.ini <<'PYEOF'
 import configparser
+import os
 import sys
 
 new = configparser.ConfigParser(interpolation=None)
@@ -135,7 +138,7 @@ def fallback(section, option, default):
         new.set(section, option, default)
 
 fallback("virtwho", "username", "root")
-fallback("virtwho", "password", "REDACTED_CCT_3169")
+fallback("virtwho", "password", os.environ.get("GUEST_ROOT_PASS"))
 fallback("virtwho", "package", None)
 fallback("virtwho", "test_rpms", None)
 # rhel_compose: setup-virtwho-test.sh resolved the TF alias (e.g.
@@ -189,22 +192,10 @@ HYP=${HYPERVISOR:-esx}
 if [ "$HYP" = "libvirt" ]; then
     # Read the hypervisor coordinates from the same ini path the
     # fixup above wrote ($INI_FILE -- the tmpfs target when the
-    # marker branch ran), with configparser so values containing '='
-    # survive (review PR297-12; the old awk read the literal
-    # virtwho.ini instead of $INI_FILE).
-    mapfile -t HYP_CREDS < <(python3 - "$INI_FILE" "$HYP" <<'PYEOF'
-import configparser
-import sys
-
-path, section = sys.argv[1], sys.argv[2]
-cfg = configparser.ConfigParser(interpolation=None)
-cfg.optionxform = str
-cfg.read(path)
-for option in ("server", "username", "password"):
-    print(cfg.get(section, option, fallback="")
-          if cfg.has_section(section) else "")
-PYEOF
-)
+    # marker branch ran), with the shared configparser read (lib.sh's
+    # ini_read) so values containing '=' or spaces survive.
+    mapfile -d '' -t HYP_CREDS < <(ini_read "$INI_FILE" "$HYP" \
+        server username password)
     HYP_SERVER=${HYP_CREDS[0]:-}
     HYP_USER=${HYP_CREDS[1]:-}
     HYP_PASS=${HYP_CREDS[2]:-}
@@ -227,7 +218,7 @@ PYEOF
             # redirect create the key mode 0600 from the first byte:
             # there is no world-readable window between creation and
             # the chmod below, and a crash mid-decode cannot leave a
-            # world-readable key behind (review PR297-11). The tmpfs
+            # world-readable key behind. The tmpfs
             # copy is shredded by cleanup-secrets.sh in the tmt
             # finish step.
             SSH_KEY_TMP=/dev/shm/virtwho-ssh-key
@@ -272,11 +263,14 @@ PYEOF
         # The injected/CI keys are already authorized on the hypervisor;
         # only the ephemeral key needs ssh-copy-id (and the hypervisor
         # password for it). sshpass -e with SSHPASS set only for this
-        # command keeps the password off the process list.
+        # command keeps the password off the process list; the options
+        # are lib.sh's shared SSH_BASE_OPTS baseline (sshpass execvp's
+        # the ssh-copy-id/ssh pair itself, so the array is spliced
+        # instead of going through ssh_exec).
         if [ -z "${CCT_SSH_KEY_B64:-}" ] && [ -z "${CCT_SSH_KEY_URL:-}" ] \
             && [ -n "$HYP_PASS" ]; then
             SSHPASS="$HYP_PASS" sshpass -e ssh-copy-id -i "${SSH_KEY_TMP}.pub" \
-                -o StrictHostKeyChecking=no "${HYP_USER:-root}@${HYP_SERVER}" || true
+                "${SSH_BASE_OPTS[@]}" "${HYP_USER:-root}@${HYP_SERVER}" || true
         fi
 
         # The key is never copied to /root/.ssh/virtwho-qe: nothing in
@@ -284,7 +278,10 @@ PYEOF
         # flow creates its own key on the hosts it builds), and copying
         # the key to disk would defeat the tmpfs-only design.
 
-        ssh -o StrictHostKeyChecking=no -o BatchMode=yes \
+        # Key-only reachability probe through the shared runner
+        # (lib.sh's ssh_exec prepends the transport baseline --
+        # bounded connect included).
+        ssh_exec -o BatchMode=yes \
             "${HYP_USER:-root}@${HYP_SERVER}" hostname \
             && echo "SSH to $HYP_SERVER: OK" \
             || echo "WARNING: SSH to $HYP_SERVER failed (tests may fail)"
@@ -296,7 +293,14 @@ if is_bootc; then
   echo "Image-mode (bootc) detected"
 
   if command -v podman > /dev/null; then
-    podman pull images.paas.redhat.com/rhsmqe/rhsm-squid:latest 2>/dev/null || true
+    # The bad-proxy container image comes from the environment; there
+    # is no default (an internal registry literal does not belong in a
+    # public repo). The pre-pull is best-effort.
+    if [ -n "${VIRTWHO_SQUID_IMAGE:-}" ]; then
+      podman pull "$VIRTWHO_SQUID_IMAGE" 2>/dev/null || true
+    else
+      echo "VIRTWHO_SQUID_IMAGE not set; skipping the bad-proxy container image pre-pull"
+    fi
   fi
 
   # Auto-exclude image-mode-incompatible tests. Extract any existing -m
