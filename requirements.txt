@@ -2,13 +2,18 @@
 # Other required packages could be found in the Dockerfile of the container
 # image used by the CI pipelines (see the CI pipelines repository)
 # Line beginning with 'RUN yum -y install '
-pytest==7.2.2
-pytest-xdist
-pytest-services
-pytest-html
-pytest-flake8
-pytest-mock
-pytest-timeout
+# pytest 9.0.3 closes CVE-2025-71176. The plugin cluster is pinned to
+# the current releases the guest environment already resolves (each
+# declares pytest>=7 with no upper bound; pytest-services 2.3.0 is
+# the pytest-9-aware release). pytest-flake8 is dropped: nothing in
+# this repo invokes it (lint is ruff's job in CI) and its revival
+# line is untested against pytest 9.
+pytest==9.0.3
+pytest-xdist==3.8.0
+pytest-services==2.3.0
+pytest-html==4.2.0
+pytest-mock==3.17.0
+pytest-timeout==2.4.0
 attrdict
 paramiko
 requests
