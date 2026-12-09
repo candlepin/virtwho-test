@@ -814,7 +814,12 @@ def destination_tier():
     """
     tier = os.environ.get("VIRTWHO_DESTINATION", "").strip().lower()
     if not tier:
-        tier = getattr(config.job, "destination", "").strip().lower()
+        # Safe access: a hand-written ini without a [job] section
+        # makes config.job itself missing; treat that as no record
+        # (the documented hand-written-ini fallback: container).
+        job = getattr(config, "job", None)
+        destination = getattr(job, "destination", "") if job is not None else ""
+        tier = destination.strip().lower()
     if tier not in ("container", "stage"):
         if tier:
             logger.warning(
@@ -978,8 +983,12 @@ def proxy_data():
             )
         proxy_server, proxy_port = "localhost", str(SQUID_NOAUTH_PORT)
     else:
-        proxy_server = getattr(config.virtwho, "proxy_server", "") or ""
-        proxy_port = getattr(config.virtwho, "proxy_port", "") or ""
+        # Safe access: an ini without a [virtwho] section makes
+        # config.virtwho itself missing; treat that as the missing
+        # entries the skip below names.
+        virtwho = getattr(config, "virtwho", None)
+        proxy_server = (getattr(virtwho, "proxy_server", "") or "").strip()
+        proxy_port = (getattr(virtwho, "proxy_port", "") or "").strip()
         if not proxy_server or not proxy_port:
             pytest.skip(
                 "VIRTWHO_DESTINATION=stage: the good proxy is read "
