@@ -376,17 +376,24 @@ Notes:
   repo container and no ``VIRTWHO_CP_REPO_IMAGE`` knob -- nothing in
   the suite consumes content from the destination.
 * ``VIRTWHO_SQUID_IMAGE`` (optional, plain non-secret variable) names
-  the container image the bad-proxy tests run
-  (``tests/conftest.py`` and the two pre-pull hooks); there is no
-  default -- the bad-proxy tests skip with a warning when it is unset,
-  so pipelines that run them must deliver it. Both CI pipelines do
-  (rhsm-jobs !562, merged 2026-11-20, delivers it to both virt-who
-  pipelines as a plain request-time variable), and the live
-  validation runs confirm the delivery end to end: the bad-proxy
-  fixture executed there (the tests skip only via their unrelated
-  RHEL-75641/RHEL-12391 xfail marker, never via the unset-variable
-  skip). A pipeline that sees the unset-variable skip therefore has a
-  delivery regression, not an expected outcome.
+  the container image the proxy tests run (``tests/conftest.py`` and
+  the two pre-pull hooks); there is no default -- the proxy tests
+  skip with a warning when it is unset, so pipelines that run them
+  must deliver it. Both CI pipelines do (rhsm-jobs !562, merged
+  2026-11-20, delivers it to both virt-who pipelines as a plain
+  request-time variable), and the live validation runs confirm the
+  delivery end to end: the bad-proxy fixture executed there (the
+  tests skip only via their unrelated RHEL-75641/RHEL-12391 xfail
+  marker, never via the unset-variable skip). A pipeline that sees
+  the unset-variable skip therefore has a delivery regression, not an
+  expected outcome. In the container destination tier (the default)
+  the same image's noauth mode (port 3129) is also the suite's
+  ``good`` proxy: the corp proxy refuses the CONNECT to the
+  containerized Candlepin destination's internal name (503), so a
+  reachable good proxy cannot come from outside the guest. The ini's
+  ``[virtwho] proxy_server/proxy_port`` (the stage tier's good
+  proxy) are read only when ``VIRTWHO_DESTINATION=stage``; absent
+  there, the proxy tests skip naming the missing ini entries.
 * ``VIRTWHO_VIRTWHO_PASSWORD`` (secret) sets the root password of the
   guest the suite itself logs into (the virt-who host IS this guest,
   so ``run-tests.sh`` sets the account's password from it); when
