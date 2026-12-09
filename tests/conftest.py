@@ -800,6 +800,38 @@ def register_data():
     return data
 
 
+def destination_tier():
+    """The destination tier the run was built for: 'container' or 'stage'.
+
+    Prefers the VIRTWHO_DESTINATION environment variable (the knob
+    configure-proxy.sh and generate-virtwho-ini.sh read); when unset,
+    falls back to the [job] destination record the generator writes
+    into the ini (a hand-written ini with no record means the old
+    contract: the container default, matching the rest of the suite).
+    Any value other than container/stage is treated as container with
+    a warning -- the generator hard-fails on bogus values before the
+    suite ever runs, so this is only a local-run courtesy.
+    """
+    tier = os.environ.get("VIRTWHO_DESTINATION", "").strip().lower()
+    if not tier:
+        # Safe access: a hand-written ini without a [job] section
+        # makes config.job itself missing; treat that as no record
+        # (the documented hand-written-ini fallback: container).
+        job = getattr(config, "job", None)
+        destination = getattr(job, "destination", "") if job is not None else ""
+        tier = destination.strip().lower()
+    if tier not in ("container", "stage"):
+        if tier:
+            logger.warning(
+                "Unrecognized destination tier %r; treating it as "
+                "'container' (the generator validates this before the "
+                "suite runs)",
+                tier,
+            )
+        tier = "container"
+    return tier
+
+
 # The bad-proxy container image comes from the environment; there is
 # no default (an internal registry literal does not belong in a
 # public repo). Both CI pipelines deliver it as a plain request-time
@@ -815,6 +847,25 @@ def register_data():
 # skip table the run audits.
 SQUID_IMAGE = os.environ.get("VIRTWHO_SQUID_IMAGE", "")
 SQUID_CONTAINER = "squid-bad"
+# Port of the noauth mode of the rhsm-squid container. When the
+# destination tier is container (the default) the containerized
+# Candlepin pod is reachable directly from the test host, but a
+# corp "good proxy" (squid.corp.redhat.com:3128) refuses the CONNECT
+# to the internal destination name -- the good proxy for the suite is
+# therefore the noauth mode of this same container ('all' mode runs
+# it alongside the bad modes), mirroring how the rhsm-qe
+# subscription-manager tests wire candlepin-unofficial + rhsm-squid.
+SQUID_NOAUTH_PORT = 3129
+# One shared rhsm-squid container carries BOTH roles in the
+# container destination tier: the bad proxies the negative tests aim
+# at (unauth 3130, blocklist 3132) and the noauth 3129 that is the
+# good proxy there. It runs with --network host and a hosts entry
+# mapping the destination name to the host's loopback (the pod
+# publishes its hostPort on the host, and /etc/hosts resolves the
+# name to 127.0.0.1 only for the host's own netns -- a bridged
+# container would neither see that hosts entry nor reach the pod via
+# its own 127.0.0.1). Stage tier keeps the default bridge network
+# with published ports, unchanged.
 SQUID_PROXY_MODES = {
     "unauth": {
         "port": 3130,
@@ -831,8 +882,10 @@ SQUID_PROXY_MODES = {
 
 @pytest.fixture(scope="function")
 def bad_proxy_container(ssh_host):
-    """Start a local rhsm-squid container in 'all' mode (unauth + blocklist).
-    Yields a dict with server, container name, and per-mode port details.
+    """Start a local rhsm-squid container in 'all' mode (noauth + unauth
+    + blocklist). Yields a dict with server, container name, and
+    per-mode port details; the noauth entry (port 3129) doubles as the
+    good proxy in the container destination tier (see proxy_data).
     Tears down the container on completion regardless of test outcome."""
     target_domain = register_handler.server
     if not SQUID_IMAGE:
@@ -843,12 +896,24 @@ def bad_proxy_container(ssh_host):
             "image delivery is broken)"
         )
     ssh_host.runcmd(f"podman rm -f {SQUID_CONTAINER} 2>/dev/null || true")
-    port_args = " ".join(
-        f"-p {m['port']}:{m['port']}" for m in SQUID_PROXY_MODES.values()
-    )
+    if destination_tier() == "container":
+        # Host netns + explicit hosts entry: the destination name
+        # (candlepin) must resolve to the host loopback where the
+        # pod publishes 8443, exactly as it does for the host itself.
+        net_args = (
+            "--network host "
+            f"--add-host {register_handler.server}:127.0.0.1"
+        )
+    else:
+        # Stage tier: the good proxy comes from the ini (corp
+        # proxy), so only the bad modes need publishing -- keep the
+        # previously published surface unchanged.
+        net_args = " ".join(
+            f"-p {m['port']}:{m['port']}" for m in SQUID_PROXY_MODES.values()
+        )
     ret, output = ssh_host.runcmd(
         f"podman run -d --name {SQUID_CONTAINER} "
-        f"{port_args} "
+        f"{net_args} "
         f"-e BLOCKLIST_DOMAINS={target_domain} "
         f"{SQUID_IMAGE} all"
     )
@@ -859,6 +924,7 @@ def bad_proxy_container(ssh_host):
     yield {
         "server": "localhost",
         "container": SQUID_CONTAINER,
+        "noauth": {"port": str(SQUID_NOAUTH_PORT)},
         "modes": {
             name: {"port": str(m["port"]), "log_marker": m["log_marker"]}
             for name, m in SQUID_PROXY_MODES.items()
@@ -883,10 +949,55 @@ def bad_proxy_was_used(ssh_host, container_name):
 @pytest.fixture(scope="session")
 def proxy_data():
     """Proxy data for testing (good proxy only; bad proxy comes from
-    the bad_proxy_container fixture)."""
+    the bad_proxy_container fixture).
+
+    The good proxy depends on the destination tier:
+
+    * container (the default): the containerized Candlepin pod is
+      reachable directly from this host, and the corp proxy refuses
+      the CONNECT to its internal name (503). The good proxy is the
+      noauth mode (port 3129) of the rhsm-squid container started by
+      bad_proxy_container -- the same containerized-proxy pattern the
+      rhsm-qe subscription-manager tests use. Requires
+      VIRTWHO_SQUID_IMAGE; without it these tests SKIP rather than
+      fail confusingly.
+    * stage: the good proxy is read from [virtwho]
+      proxy_server/proxy_port in the ini. The served ini no longer
+      carries those entries; the stage tier is expected to re-supply
+      them via its stage-specific ini/overlay. Absent (or empty),
+      these tests SKIP with the missing piece named instead of
+      crashing on AttributeError.
+    """
+    if destination_tier() == "container":
+        absent = candlepin_destination_absent()
+        if absent:
+            pytest.skip(absent)
+        if not SQUID_IMAGE:
+            pytest.skip(
+                "VIRTWHO_DESTINATION=container: the good proxy is the "
+                "noauth mode (port 3129) of the rhsm-squid container, "
+                "but VIRTWHO_SQUID_IMAGE is not set; skipping the "
+                "proxy tests (both CI pipelines deliver this variable "
+                "via rhsm-jobs !562 -- if this is a pipeline run, the "
+                "image delivery is broken)"
+            )
+        proxy_server, proxy_port = "localhost", str(SQUID_NOAUTH_PORT)
+    else:
+        # Safe access: an ini without a [virtwho] section makes
+        # config.virtwho itself missing; treat that as the missing
+        # entries the skip below names.
+        virtwho = getattr(config, "virtwho", None)
+        proxy_server = (getattr(virtwho, "proxy_server", "") or "").strip()
+        proxy_port = (getattr(virtwho, "proxy_port", "") or "").strip()
+        if not proxy_server or not proxy_port:
+            pytest.skip(
+                "VIRTWHO_DESTINATION=stage: the good proxy is read "
+                "from [virtwho] proxy_server/proxy_port in the ini, "
+                "which are absent (the served ini dropped them); the "
+                "stage tier must re-supply them via the stage-specific "
+                "ini/overlay"
+            )
     proxy = {}
-    proxy_server = config.virtwho.proxy_server
-    proxy_port = config.virtwho.proxy_port
     good_proxy = f"{proxy_server}:{proxy_port}"
     proxy["server"] = proxy_server
     proxy["port"] = proxy_port

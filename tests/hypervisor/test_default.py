@@ -139,12 +139,16 @@ class TestHypervisorPositive:
             hypervisor_uuid = hypervisor_detail["uuid"]
 
             proxy_env_statement = ""
-            if hasattr(config.rhsm, "proxy_hostname") and hasattr(
-                config.rhsm, "proxy_port"
-            ):
+            # The container tier's [rhsm] overlay ships
+            # proxy_hostname/proxy_port as EMPTY strings (not absent):
+            # treat empty values as no proxy instead of building a
+            # nonsense "http://:" statement.
+            rhsm_proxy_hostname = getattr(config.rhsm, "proxy_hostname", "") or ""
+            rhsm_proxy_port = getattr(config.rhsm, "proxy_port", "") or ""
+            if rhsm_proxy_hostname and rhsm_proxy_port:
                 proxy_url = (
-                    f"http://{config.rhsm.proxy_hostname}:"
-                    f"{config.rhsm.proxy_port}"
+                    f"http://{rhsm_proxy_hostname}:"
+                    f"{rhsm_proxy_port}"
                 )
                 proxy_env_statement = (
                     f"https_proxy={shlex.quote(proxy_url)}"
