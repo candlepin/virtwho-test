@@ -8,7 +8,11 @@
 # the pytest-9-aware release). pytest-flake8 is dropped: nothing in
 # this repo invokes it (lint is ruff's job in CI) and its revival
 # line is untested against pytest 9.
-pytest==9.0.3
+# pytest 9 requires python >= 3.10. el9's system python is 3.9 and the
+# el9 compose is the release under test, so changing it is off the table;
+# pin pytest 8.4.2 (the newest py3.9-compatible release) there instead.
+pytest==9.0.3; python_version >= "3.10"
+pytest==8.4.2; python_version < "3.10"
 pytest-xdist==3.8.0
 pytest-services==2.3.0
 pytest-html==4.2.0
