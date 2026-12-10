@@ -11,10 +11,13 @@
 # pytest 9 requires python >= 3.10. el9's system python is 3.9 and the
 # el9 compose is the release under test, so changing it is off the table;
 # pin pytest 8.4.2 (the newest py3.9-compatible release) there instead.
+# pytest-services 2.3.0 requires python >= 3.11; el9's pip only offers
+# 2.2.2 there, so gate it the same way.
 pytest==9.0.3; python_version >= "3.10"
 pytest==8.4.2; python_version < "3.10"
 pytest-xdist==3.8.0
-pytest-services==2.3.0
+pytest-services==2.3.0; python_version >= "3.11"
+pytest-services==2.2.2; python_version < "3.11"
 pytest-html==4.2.0
 pytest-mock==3.17.0
 pytest-timeout==2.4.0
