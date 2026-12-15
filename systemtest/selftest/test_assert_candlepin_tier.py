@@ -115,11 +115,14 @@ class TestVacuousGreenGuard:
 
     def test_run_tests_invokes_the_guard_before_pytest(self):
         # source-level pin (run-tests.sh cannot run hermetically): the
-        # guard runs before pytest, and bootc container-build contexts
-        # keep the conftest skip instead of the hard failure
+        # guard runs before pytest; bootc guests keep the conftest skip
+        # ONLY when no execute-time deploy was attempted (no runtime
+        # podman) -- a bootc guest whose execute-time deploy ran is
+        # guarded like a standard run
         text = RUN_TESTS.read_text()
         assert "assert-candlepin-tier.sh" in text
-        assert "if ! is_bootc; then" in text
+        assert 'if ! is_bootc || [ "$CANDLEPIN_EXECUTE_DEPLOY" = "1" ]; then' \
+            in text
         assert text.index("assert-candlepin-tier.sh") \
             < text.index("pytest tests/"), \
             "the guard must assert the marker BEFORE pytest starts"

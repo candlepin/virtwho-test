@@ -421,15 +421,58 @@ fi
 
 cd "${VIRTWHO_TEST_DIR}"
 
+# --- Execute-time deploy of the containerized Candlepin pod ------
+# bootc/image-mode guests: the tmt prepare phase runs inside the
+# Containerfile build (no podman, no systemd), so prepare-candlepin.sh
+# legitimately no-op'd there and the .virtwho-candlepin-ready marker is
+# absent -- every destination-coupled test then failed at runtime
+# (image-mode gate #22: 22x gaierror 'candlepin', TF a0338e74). The pod
+# can only be deployed on the BOOTED guest, at execute time (rhsm-qe
+# does the same on the bootc guests that work). So: when the marker is
+# absent AND this guest has a runtime podman, invoke
+# prepare-candlepin.sh here -- it is skip-never-hard-fail (no podman,
+# an unreachable registry, a readiness timeout or a data-contract drift
+# all exit 0 with the marker missing and a LOUD warning).
+# Standard (non-bootc) guests already deployed in the prepare phase, so
+# the marker exists and this block does nothing -- no re-pull, no
+# redeploy, standard behavior unchanged. The re-run is gated on the
+# marker ONLY (never on pod existence), so a slow digest re-pull never
+# happens on standard runs.
+# VIRTWHO_PREPARE_INSTALL_DIR pins the marker to the tree the suite
+# actually executes against (${VIRTWHO_TEST_DIR}): on bootc the
+# default (lib.sh's detect_install_dir) is the read-only ostree path
+# /usr/share/virtwho-test, and a marker written there could never
+# reach the writable copy the tests, conftest.py and the guard below
+# read. On standard runs the override resolves to the same
+# /opt/virtwho-test the prepare phase used, so the paths agree.
+CANDLEPIN_EXECUTE_DEPLOY=0
+EXECUTE_DESTINATION=$(printf '%s' "${JOB_DESTINATION:-${VIRTWHO_DESTINATION:-container}}" | tr '[:upper:]' '[:lower:]')
+EXECUTE_MARKER="${VIRTWHO_TEST_DIR}/.virtwho-candlepin-ready"
+if [ ! -f "$EXECUTE_MARKER" ] && [ "$EXECUTE_DESTINATION" = "container" ] \
+    && command -v podman > /dev/null 2>&1; then
+    CANDLEPIN_EXECUTE_DEPLOY=1
+    echo "Marker ${EXECUTE_MARKER} is absent and podman is available on this booted guest; deploying the containerized Candlepin destination at execute time (bootc prepare has no podman)"
+    if ! VIRTWHO_PREPARE_INSTALL_DIR="${VIRTWHO_TEST_DIR}" \
+        bash "${SCRIPT_DIR}/prepare-candlepin.sh"; then
+        # prepare-candlepin.sh is skip-never-hard-fail by contract, so a
+        # non-zero exit is an anomaly: warn and let the guard below
+        # decide (the marker is the state that matters, never the
+        # exit code).
+        echo "WARNING: execute-time prepare-candlepin.sh exited non-zero; the readiness marker is the source of truth (see the guard below)" >&2
+    fi
+fi
+
 # --- vacuous-green guard ---------------------------------------------
 # A pipeline run whose ini selects the container destination must not
 # report green when the tier was silently absent: assert the readiness
 # marker BEFORE pytest starts. The guard reads the ini's [job] tier
 # record (not the env), so hand-written inis without the option keep
-# the old contract and satellite cells are exempt; bootc
-# container-build contexts keep the conftest skip (prepare
-# legitimately runs there without a runtime podman).
-if ! is_bootc; then
+# the old contract and satellite cells are exempt. bootc guests keep
+# the conftest skip ONLY when no execute-time deploy was attempted
+# (i.e. no runtime podman -- exactly the old exemption); a bootc guest
+# whose execute-time deploy was attempted is guarded like a standard
+# run: a failed deploy must be a red run, never green-with-skips.
+if ! is_bootc || [ "$CANDLEPIN_EXECUTE_DEPLOY" = "1" ]; then
     bash "${SCRIPT_DIR}/assert-candlepin-tier.sh" "$INI_FILE" "${VIRTWHO_TEST_DIR}"
 fi
 

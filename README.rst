@@ -351,7 +351,20 @@ Notes:
   the per-test skip in ``tests/conftest.py`` remains as
   defense-in-depth for the contexts that legitimately have no
   runtime podman (bootc container-build prepare contexts, hand
-  written inis without a ``[job] destination`` record).
+  written inis without a ``[job] destination`` record). On
+  bootc/image-mode guests the tmt prepare phase runs inside the
+  Containerfile build (no podman, no systemd), so
+  ``run-tests.sh`` additionally deploys the pod at **execute
+  time** on the booted guest: when the marker is absent but a
+  runtime podman is available, it invokes ``prepare-candlepin.sh``
+  itself (with ``VIRTWHO_PREPARE_INSTALL_DIR`` pinned to the
+  writable tree the suite executes against) before the guard runs,
+  and a bootc run whose execute-time deploy was attempted is
+  guarded like a standard run instead of relying on the per-test
+  skips; a bootc guest with no runtime podman keeps the old
+  per-test-skip semantics exactly. Standard (non-bootc) runs are
+  unaffected: the marker from the prepare phase exists, so the
+  execute-time deploy never re-runs.
   ``stage`` restores the sentinel flow
   unchanged for the scheduled fidelity tier (``[job]`` records the
   selection in ``destination``). Known limits of the container tier:
